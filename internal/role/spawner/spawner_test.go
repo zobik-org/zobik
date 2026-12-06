@@ -403,6 +403,20 @@ func newFixture(t *testing.T, lifetime time.Duration, noCatalog bool, edits ...f
 				}
 				return nodes, nil
 			},
+			// The roster follows what the fake brings up and down, as
+			// docker_reader's events do.
+			Watch: func(ctx context.Context, changed func()) error {
+				t := time.NewTicker(200 * time.Millisecond)
+				defer t.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-t.C:
+						changed()
+					}
+				}
+			},
 			ContextAddr: n.ContextAddr,
 		})
 	})

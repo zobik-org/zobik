@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/node_review.completed.schema.json",
+  "description": "The data of the task.completed with which the Spawner closes a node_review, addressed to the Network Monitor that announced it (architecture §3.12.3, §3.13.5, implementation §10.1). The common fields are in data.schema.json.",
+  "type": "object",
+  "required": ["action"],
+  "properties": {
+    "action": {
+      "description": "The review's outcome as the Network Monitor reads it (architecture §3.13.5): archived, the node was archived; no_action, nothing is created or archived and routine triggers are silenced; snoozed, every trigger is silenced while a trial matures; capped, every trigger is silenced until the operator decides.",
+      "type": "string",
+      "enum": ["archived", "no_action", "snoozed", "capped"]
+    },
+    "snooze_until": {
+      "description": "How long the node is snoozed, as an amount the Network Monitor anchors at the close: observations of the node with snoozed, milliseconds of admission_clock with no_action. It travels with those two and is absent with archived and capped (implementation §5.9).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "reason": {
+      "description": "Why a no_action close had nothing to do, when the cause is not the plain outcome: not_provisioned, the node is not one the Spawner provisioned; hitl_channel, the node serves a hitl_contact_* topic (architecture §3.13.4).",
+      "type": "string",
+      "enum": ["not_provisioned", "hitl_channel"]
+    }
+  }
+}
