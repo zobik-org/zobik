@@ -138,7 +138,8 @@ var Roles = []Role{
 	{Unit: "network_monitor", Scope: bus.NetworkMonitorScope, Topic: networkmonitor.Topic,
 		Consumers: networkmonitor.Consumers, ReadsEngine: true,
 		Args: []string{"--role=network_monitor"}, WaitsFor: []string{"config", unitDockerReader}},
-	// The Spawner claims the operator's requests on the fleet, and provisions on
+	// The Spawner claims the operator's requests on the fleet and the Network
+	// Monitor's reviews, and provisions on
 	// the container engine; zobik init adds its deployment parameters to Args
 	// (implementation §1.2.4). It observes every announcement, award and close
 	// of the network, which is how it counts vacancy rounds and knows which node

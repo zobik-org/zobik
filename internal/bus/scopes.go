@@ -154,7 +154,7 @@ var ChannelScope = Scope{
 }
 
 // SpawnerScope is the Spawner's: it claims the operator's requests on the
-// fleet and the vacant tasks, reads the configuration a node is provisioned
+// fleet, the reviews and the vacant tasks, reads the configuration a node is provisioned
 // under and the rates its embeddings are valued with, creates and deletes the
 // nodes' durable consumers, observes the lease renewals, which tell it which
 // node is busy, and announces the point query of the snapshot it archives

@@ -78,7 +78,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		sweep:     make(chan struct{}, 1),
 		queries:   map[string]chan *bus.Event{},
 	}
-	for _, topic := range []string{TopicProvision, TopicRetire, TopicCatalogQuery, TopicTopicQuery} {
+	for _, topic := range []string{TopicProvision, TopicRetire, TopicReview, TopicCatalogQuery, TopicTopicQuery} {
 		s.claimants[topic] = claim.New(rt.ID, rt.Credential, js, nc, topic)
 	}
 	s.head.Store(head)
@@ -106,11 +106,12 @@ type spawner struct {
 	js jetstream.JetStream
 	nc *nats.Conn
 	o  Options
-	// claimants are its cycles on the operator's requests, by topic.
+	// claimants are its cycles on the operator's requests and on the reviews,
+	// by topic.
 	claimants map[string]*claim.Claimant
 	head      atomic.Pointer[globalconfig.Record]
-	// acts are the requests it won, which it executes one at a time: admission
-	// counts the fleet serially (implementation §1.2.4).
+	// acts are the requests and reviews it won, which it executes one at a
+	// time: admission counts the fleet serially (implementation §1.2.4).
 	acts chan act
 	// fleet is held by whatever changes the fleet: an act, or the renewal when
 	// it archives what is being deleted.
@@ -296,7 +297,13 @@ func (s *spawner) execute(ctx context.Context, x act) {
 	}
 
 	s.fleet.Lock()
-	out, err := s.request(ctx, x.topic, a)
+	var out outcome
+	var err error
+	if x.topic == TopicReview {
+		out, err = s.review(ctx, a)
+	} else {
+		out, err = s.request(ctx, x.topic, a)
+	}
 	s.fleet.Unlock()
 	if err != nil {
 		log.Printf("spawner: %s left to its re-announcement: %v", a.TaskID, err)
