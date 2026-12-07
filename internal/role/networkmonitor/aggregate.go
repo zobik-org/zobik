@@ -38,6 +38,10 @@ type Aggregate struct {
 	// SinceRoster counts the assignments on its topic since the last change to
 	// the topic's roster (implementation §5.4).
 	SinceRoster int `json:"since_roster"`
+	// TopicAssignments counts the assignments on its topic since it entered
+	// the roster, which the maturation deadline reads; a gap does not reset it
+	// (architecture §3.12.3, implementation §1.2.8).
+	TopicAssignments int `json:"topic_assignments"`
 	// Proposals are its proposals whose assignment it has not yet seen, by
 	// TaskID: the families are read separately, so an assignment can arrive
 	// before the proposals of its auction.

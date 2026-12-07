@@ -21,9 +21,9 @@ type rejection struct{ reason string }
 func (r *rejection) Error() string { return r.reason }
 
 // point answers the point form from the node's key, with the vector of
-// architecture §3.12.2. A node_id outside the roster—where no structural node
-// is—and a target_topic other than the node's are rejected (implementation
-// §1.2.8). A node the roster does not hold yet may have been provisioned since
+// architecture §3.12.2 and its topic_assignments. A node_id outside the
+// roster—where no structural node is—and a target_topic other than the node's
+// are rejected (implementation §1.2.8). A node the roster does not hold yet may have been provisioned since
 // the last change the role saw, so the roster is read again before rejecting.
 func (m *monitor) point(ctx context.Context, a *claim.Assignment) (map[string]any, error) {
 	var req pointRequest
@@ -33,12 +33,12 @@ func (m *monitor) point(ctx context.Context, a *claim.Assignment) (map[string]an
 	if req.TargetTopic == "" {
 		return nil, &rejection{"the point form names the target_topic of the node"}
 	}
-	v, topic, ok := m.vector(req.NodeID)
+	v, topic, assignments, ok := m.vector(req.NodeID)
 	if !ok {
 		if err := m.syncRoster(ctx, false); err != nil {
 			return nil, err
 		}
-		v, topic, ok = m.vector(req.NodeID)
+		v, topic, assignments, ok = m.vector(req.NodeID)
 	}
 	switch {
 	case !ok:
@@ -46,16 +46,17 @@ func (m *monitor) point(ctx context.Context, a *claim.Assignment) (map[string]an
 	case topic != req.TargetTopic:
 		return nil, &rejection{fmt.Sprintf("the node's topic is %s, not %s", topic, req.TargetTopic)}
 	}
-	return map[string]any{"node_id": req.NodeID, "target_topic": topic, "signals": v}, nil
+	return map[string]any{"node_id": req.NodeID, "target_topic": topic, "signals": v, "topic_assignments": assignments}, nil
 }
 
-// vector computes the signals of a node of the roster, with its topic.
-func (m *monitor) vector(id string) (Vector, string, bool) {
+// vector computes the signals of a node of the roster, with its topic and its
+// topic_assignments (architecture §3.12.3).
+func (m *monitor) vector(id string) (Vector, string, int, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a, ok := m.st.nodes[id]
 	if !ok {
-		return Vector{}, "", false
+		return Vector{}, "", 0, false
 	}
-	return a.Vector(m.params, time.Now().UTC()), a.Topic, true
+	return a.Vector(m.params, time.Now().UTC()), a.Topic, a.TopicAssignments, true
 }

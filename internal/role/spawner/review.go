@@ -26,6 +26,7 @@ const (
 	ActionArchived = "archived"
 	ActionNoAction = "no_action"
 	ActionSnoozed  = "snoozed"
+	ActionCapped   = "capped"
 )
 
 // The data.reason values of a no_action close (architecture §3.13.4,
@@ -34,6 +35,12 @@ const (
 	ReasonNotProvisioned = "not_provisioned"
 	ReasonHITLChannel    = "hitl_channel"
 	ReasonNotEvaluable   = "not_evaluable"
+	// The candidate that was due cannot be provisioned (architecture §3.13.4,
+	// §3.13.10).
+	ReasonNoCandidate       = "no_candidate"
+	ReasonExplorationCap    = "exploration_cap"
+	ReasonOperatorSlot      = "operator_slot"
+	ReasonCapacityExhausted = "capacity_exhausted"
 )
 
 // The trigger_reason values the comparison resolves: low_score under
@@ -49,10 +56,11 @@ const (
 
 // reviewRequest is what the Spawner reads of a node_review.
 type reviewRequest struct {
-	NodeID        string          `json:"node_id"`
-	TargetTopic   string          `json:"target_topic"`
-	TriggerReason string          `json:"trigger_reason"`
-	Signals       json.RawMessage `json:"signals"`
+	NodeID           string          `json:"node_id"`
+	TargetTopic      string          `json:"target_topic"`
+	TriggerReason    string          `json:"trigger_reason"`
+	Signals          json.RawMessage `json:"signals"`
+	TopicAssignments int             `json:"topic_assignments"`
 }
 
 // review resolves a node_review along the path of architecture §3.13.4: the
@@ -130,9 +138,9 @@ func (s *spawner) archiveReviewed(ctx context.Context, cat Catalog, a *claim.Ass
 
 // compare runs the comparison of architecture §3.13.4 over the node under
 // review: the rule its trigger_reason decides, the neighborhood among the
-// entries of its topic, and the outcomes of architecture §3.13.5. The
-// candidates enter with the Local Catalog's choice, so until then a review that
-// would provision one fails, as an unbuilt rule does.
+// entries of its topic, and the outcomes of architecture §3.13.5. Each marked
+// candidate it reads, N included, goes through the maturation expiry
+// (implementation §1.2.4).
 func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment, req reviewRequest, fleet []Running, n Running) (outcome, error) {
 	p, err := readStrategy(s.head.Load())
 	if err != nil {
@@ -140,6 +148,19 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	}
 	disqualification := req.TriggerReason == triggerLowScore
 	nv := readSignals(req.Signals)
+	marked, err := s.marks(ctx, cat)
+	if err != nil {
+		return outcome{}, err
+	}
+	if marked[n.NodeID] {
+		maturing, err := s.expiry(ctx, cat, a, p, n, &reading{Signals: req.Signals, TopicAssignments: req.TopicAssignments})
+		if err != nil {
+			return outcome{}, err
+		}
+		if !maturing && nv.NObservations < p.minObservations {
+			return outcome{Type: bus.TypeCompleted, Data: map[string]any{"action": ActionArchived}}, nil
+		}
+	}
 	if !disqualification && !p.evaluable(nv) {
 		return s.backedOff(ctx, cat, a.TaskID, n.Topic, ReasonNotEvaluable)
 	}
@@ -155,7 +176,7 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	// The live signals of every neighbor, asked together (implementation
 	// §4.3). Not being able to look at one is not knowing that it does not
 	// cover the niche, so the review abstains (architecture §3.13.4).
-	live := make([]json.RawMessage, len(neighbors))
+	live := make([]*reading, len(neighbors))
 	var asked sync.WaitGroup
 	for i, m := range neighbors {
 		asked.Go(func() { live[i] = s.pointQuery(ctx, a, m) })
@@ -170,12 +191,22 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	// keeps a trial open while either is maturing (architecture §3.13.4,
 	// §3.13.5). Under tie-break N is evaluable here; under disqualification
 	// the Network Monitor emits low_score only on an evaluable node, but the
-	// rule is the pair's.
+	// rule is the pair's. An expired candidate keeps no trial open: it is
+	// archived.
 	var immature, covered bool
 	for i, m := range neighbors {
-		mv := readSignals(live[i])
+		if marked[m.NodeID] {
+			maturing, err := s.expiry(ctx, cat, a, p, m, live[i])
+			if err != nil {
+				return outcome{}, err
+			}
+			if !maturing && readSignals(live[i].Signals).NObservations < p.minObservations {
+				continue
+			}
+		}
+		mv := readSignals(live[i].Signals)
 		if !p.evaluable(mv) || !p.evaluable(nv) {
-			immature = immature || p.maturing(mv) || p.maturing(nv)
+			immature = immature || p.maturing(mv, live[i].TopicAssignments) || p.maturing(nv, req.TopicAssignments)
 			continue
 		}
 		// A neighbor that violates the constraint never wins, and one with a
@@ -197,17 +228,11 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	}
 	switch {
 	case immature:
-		var snooze int
-		if err := json.Unmarshal(s.head.Load().Values["node_review_snooze"], &snooze); err != nil {
-			return outcome{}, fmt.Errorf("node_review_snooze: %w", err)
-		}
-		return outcome{Type: bus.TypeCompleted, Data: map[string]any{"action": ActionSnoozed, "snooze_until": snooze}}, nil
-	case disqualification:
-		return failed(errors.New("the Spawner does not provision replacement candidates yet")), nil
-	case covered:
+		return s.snoozed()
+	case covered && !disqualification:
 		return s.backedOff(ctx, cat, a.TaskID, n.Topic, "")
 	}
-	return failed(errors.New("the Spawner does not provision exploration candidates yet")), nil
+	return s.provisionCandidate(ctx, cat, a, p, n, nv, disqualification)
 }
 
 // abstention is a neighborhood the Spawner could not read (architecture
@@ -290,18 +315,12 @@ func (s *spawner) decodedVector(ctx context.Context, cat Catalog, modelID string
 
 // backedOff is a no_action close under tie-break: snoozed for no_action_snooze
 // doubled once per earlier successive review, up to max_exploration_backoff,
-// and counted in the niche (architecture §3.13.5). The niche keeps the TaskID
-// of the review it last counted, so a review that comes back after its close
-// failed is not counted twice. reason is empty for the common outcome, a
-// healthy neighbor that covers the niche without beating N.
+// and counted in the niche (architecture §3.13.5). reason is empty for the
+// common outcome, a healthy neighbor that covers the niche without beating N.
 func (s *spawner) backedOff(ctx context.Context, cat Catalog, taskID, topic, reason string) (outcome, error) {
-	ni, err := s.readNiche(ctx, cat, topic)
+	earlier, err := s.countReview(ctx, cat, taskID, topic)
 	if err != nil {
 		return outcome{}, err
-	}
-	earlier := ni.SuccessiveReviews
-	if ni.CountedReview == taskID {
-		earlier--
 	}
 	head := s.head.Load()
 	snooze, ceiling := head.Duration("no_action_snooze"), head.Duration("max_exploration_backoff")
@@ -312,18 +331,30 @@ func (s *spawner) backedOff(ctx context.Context, cat Catalog, taskID, topic, rea
 		snooze *= 2
 	}
 	snooze = min(snooze, ceiling)
-	if ni.CountedReview != taskID {
-		ni.SuccessiveReviews++
-		ni.CountedReview = taskID
-		if err := s.writeNiche(ctx, cat, topic, ni); err != nil {
-			return outcome{}, err
-		}
-	}
 	data := map[string]any{"action": ActionNoAction, "snooze_until": snooze.Milliseconds()}
 	if reason != "" {
 		data["reason"] = reason
 	}
 	return outcome{Type: bus.TypeCompleted, Data: data}, nil
+}
+
+// countReview counts a review under tie-break that does not archive N in the
+// niche's successive reviews—a no_action close or an exploration candidate—
+// and returns how many came before it (architecture §3.13.5). The niche keeps
+// the TaskID of the review it last counted, so a review that comes back after
+// its close failed is not counted twice.
+func (s *spawner) countReview(ctx context.Context, cat Catalog, taskID, topic string) (int, error) {
+	ni, err := s.readNiche(ctx, cat, topic)
+	if err != nil {
+		return 0, err
+	}
+	earlier := ni.SuccessiveReviews
+	if ni.CountedReview == taskID {
+		return earlier - 1, nil
+	}
+	ni.SuccessiveReviews++
+	ni.CountedReview = taskID
+	return earlier, s.writeNiche(ctx, cat, topic, ni)
 }
 
 // noAction is a no_action close with reason, snoozed for no_action_snooze:

@@ -29,6 +29,7 @@ import (
 	"zobik.org/zobik/internal/role/secrets"
 	"zobik.org/zobik/internal/role/spawner"
 	"zobik.org/zobik/internal/sidecar"
+	"zobik.org/zobik/internal/signing"
 )
 
 // EngineSocket is where the container engine's socket is, on the host and in
@@ -240,10 +241,16 @@ func (d *Driver) Fleet(ctx context.Context) ([]spawner.Running, error) {
 		if err != nil {
 			return nil, fmt.Errorf("deploy: %s carries no %s: %w", c.Name, labelMemory, err)
 		}
+		var grants []signing.Grant
+		if raw := c.Labels[labelEgressGrants]; raw != "" && raw != "[]" {
+			if err := json.Unmarshal([]byte(raw), &grants); err != nil {
+				return nil, fmt.Errorf("deploy: %s carries a %s that does not parse: %w", c.Name, labelEgressGrants, err)
+			}
+		}
 		out = append(out, spawner.Running{
 			NodeID: c.Labels[labelNode], Topic: c.Labels[labelTopic], ArtifactRef: digest,
 			ModelID: c.Labels[labelModelID], SimilarityFloor: floor,
-			MemoryMB: memory + sidecarMemory>>20, Provisioned: c.Created,
+			MemoryMB: memory + sidecarMemory>>20, Provisioned: c.Created, EgressGrants: grants,
 		})
 	}
 	return out, nil

@@ -351,6 +351,8 @@ type fixture struct {
 	closes   chan *nats.Msg
 	// failures are the task.failed toward the requester of the vacant tasks.
 	failures chan *nats.Msg
+	// monitor is the fake Network Monitor, nil with the real one.
+	monitor *fakeMonitor
 }
 
 // embeddingModel is the network's embedding_model: the act resolves the space
@@ -402,6 +404,7 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 		})
 	})
 	if monitor != nil {
+		f.monitor = monitor
 		monitor.start(n)
 		n.Start("task_broker", taskbroker.Run)
 		return f

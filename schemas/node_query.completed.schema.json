@@ -23,6 +23,11 @@
       "description": "In the point form, the node's signal vector, with the shape of signals.vector.schema.json, which the validator applies to it (architecture §3.12.2, implementation §10.1).",
       "type": "object",
       "properties": {}
+    },
+    "topic_assignments": {
+      "description": "In the point form, the assignments granted on the node's topic since it entered the roster, which the maturation deadline counts (architecture §3.12.3, §3.13.5).",
+      "type": "integer",
+      "minimum": 0
     }
   }
 }

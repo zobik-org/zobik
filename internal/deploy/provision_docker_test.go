@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -495,7 +496,7 @@ func TestDriver(t *testing.T) {
 	// Both halves: the Integration Sidecar reserves 32 MB.
 	want := []spawner.Running{{NodeID: node.ID, Topic: "echo", ArtifactRef: f.logic, ModelID: node.ModelID, SimilarityFloor: 0.6,
 		MemoryMB: node.MemoryMB + 32}}
-	if !slices.Equal(fleet, want) {
+	if !reflect.DeepEqual(fleet, want) {
 		t.Errorf("the fleet %+v, want %+v", fleet, want)
 	}
 

@@ -52,7 +52,8 @@ func (f *fixture) reviewTask(taskID, node, targetTopic, reason string, signals m
 	f.T.Helper()
 	data := map[string]any{
 		"topic": spawner.TopicReview, "requester_identity": requester, "origin_audience": "operator",
-		"node_id": node, "target_topic": targetTopic, "n_observations": signals["n_observations"], "trigger_reason": reason,
+		"node_id": node, "target_topic": targetTopic, "n_observations": signals["n_observations"],
+		"topic_assignments": f.monitor.topicAssignments(node), "trigger_reason": reason,
 		"signals":              signals,
 		"reopens_by_requester": []any{},
 	}

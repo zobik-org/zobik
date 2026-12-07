@@ -308,7 +308,7 @@ func (m *monitor) announce(ctx context.Context, w waiting, now, at time.Time) er
 	data := map[string]any{
 		"topic": TopicReview, "requester_identity": m.id,
 		"node_id": w.id, "target_topic": a.Topic,
-		"n_observations": w.v.NObservations, "trigger_reason": w.reason,
+		"n_observations": w.v.NObservations, "topic_assignments": a.TopicAssignments, "trigger_reason": w.reason,
 		"signals": w.v, "reopens_by_requester": a.reopens(m.params, now),
 	}
 	for k, v := range root.Inherited() {

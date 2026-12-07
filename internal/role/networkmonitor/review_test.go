@@ -46,7 +46,7 @@ func TestReviewCycle(t *testing.T) {
 		t.Fatal("no review")
 	}
 	if d["trigger_reason"] != networkmonitor.ReasonLowScore || d["node_id"] != nodeA || d["target_topic"] != topic ||
-		d["n_observations"] != 2.0 || d["requester_identity"] != nm || d["origin_audience"] != "operator" {
+		d["n_observations"] != 2.0 || d["topic_assignments"] != 2.0 || d["requester_identity"] != nm || d["origin_audience"] != "operator" {
 		t.Errorf("the review %v", d)
 	}
 	if signals, _ := d["signals"].(map[string]any); signals["score"] != 0.0 {

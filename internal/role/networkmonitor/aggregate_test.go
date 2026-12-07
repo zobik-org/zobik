@@ -102,10 +102,13 @@ func TestDropBefore(t *testing.T) {
 		Usage:        []Assignment{{At: t0}, {At: end.Add(time.Second)}},
 		Holding:      &Holding{Assigned: t0},
 		SinceRoster:  9,
-		DemandFrom:   t0,
+		// The maturation deadline only lengthens across a gap
+		// (implementation §1.2.8).
+		TopicAssignments: 9,
+		DemandFrom:       t0,
 	}
 	a.dropBefore(end)
-	if len(a.Observations) != 1 || len(a.Pending) != 0 || len(a.Usage) != 1 || a.Holding != nil || a.SinceRoster != 0 || !a.DemandFrom.Equal(end) {
+	if len(a.Observations) != 1 || len(a.Pending) != 0 || len(a.Usage) != 1 || a.Holding != nil || a.SinceRoster != 0 || a.TopicAssignments != 9 || !a.DemandFrom.Equal(end) {
 		t.Errorf("after the gap %+v", a)
 	}
 }

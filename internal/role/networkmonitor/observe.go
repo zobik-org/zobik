@@ -237,6 +237,7 @@ func (s *state) assigned(d *delta, e *bus.Event, data eventData, winner string, 
 			a.Usage = slices.Delete(a.Usage, 0, over)
 		}
 		a.SinceRoster++
+		a.TopicAssignments++
 		a.DemandFrom = stored
 	}
 	if a := d.touch(winner); a != nil {

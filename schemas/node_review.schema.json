@@ -3,7 +3,7 @@
   "$id": "https://zobik.org/schemas/node_review.schema.json",
   "description": "The data of a task.announced on node_review, which the Network Monitor announces in the trace it opens for the review and the Spawner of target_topic's partition claims (architecture §3.12.3, implementation §10.1). The common fields are in data.schema.json.",
   "type": "object",
-  "required": ["node_id", "target_topic", "n_observations", "trigger_reason", "signals", "reopens_by_requester"],
+  "required": ["node_id", "target_topic", "n_observations", "topic_assignments", "trigger_reason", "signals", "reopens_by_requester"],
   "properties": {
     "node_id": {
       "description": "The node under review, by its platform identity (architecture §3.12.3).",
@@ -17,6 +17,11 @@
     },
     "n_observations": {
       "description": "The closes in the node's quality window (architecture §3.12.1).",
+      "type": "integer",
+      "minimum": 0
+    },
+    "topic_assignments": {
+      "description": "The assignments granted on the node's topic since it entered the roster, which the maturation deadline counts (architecture §3.12.3, §3.13.5).",
       "type": "integer",
       "minimum": 0
     },
