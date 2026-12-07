@@ -177,11 +177,11 @@ func floorKey(digest string, floor float64) string {
 // no instance of which remains, and returns the archived node_ids.
 func (s *spawner) archive(ctx context.Context, cat Catalog, request *claim.Assignment, nodes []Running, reason string) ([]string, error) {
 	// The queries go out together, so archiving several nodes waits for one
-	// snapshotWait and not for one per node.
+	// pointWait and not for one per node.
 	snapshots := make([]json.RawMessage, len(nodes))
 	var asked sync.WaitGroup
 	for i, n := range nodes {
-		asked.Go(func() { snapshots[i] = s.snapshot(ctx, request, n) })
+		asked.Go(func() { snapshots[i] = s.pointQuery(ctx, request, n) })
 	}
 	asked.Wait()
 	ids := []string{}
@@ -244,33 +244,46 @@ func running(fleet []Running, digest string) []Running {
 // history in the current vector space; nil without either, which is
 // task_similarity_floor (architecture §3.13.3, implementation §4.6).
 func (s *spawner) floor(ctx context.Context, cat Catalog, digest string) (*float64, error) {
+	p, err := s.provisioning(ctx, cat, digest)
+	return p.floor, err
+}
+
+// source is where a new instance of an entry takes its floor from, which is
+// also the evidence the entry is measured with (implementation §4.3, §4.6):
+// the instance that runs, or else the floor history's row.
+type source struct {
+	floor    *float64
+	instance *Running
+	row      *floorRow
+}
+
+func (s *spawner) provisioning(ctx context.Context, cat Catalog, digest string) (source, error) {
 	fleet, err := s.o.Driver.Fleet(ctx)
 	if err != nil {
-		return nil, err
+		return source{}, err
 	}
 	if same := running(fleet, digest); len(same) > 0 {
 		n := slices.MinFunc(same, func(a, b Running) int { return strings.Compare(a.NodeID, b.NodeID) })
-		return &n.SimilarityFloor, nil
+		return source{floor: &n.SimilarityFloor, instance: &n}, nil
 	}
 	space, err := embedding.Resolve(s.head.Load().Values)
 	if err != nil {
 		// Without a vector space no row is eligible, and the act fails generating the embedding.
-		return nil, nil
+		return source{}, nil
 	}
 	rows, err := cat.Records(ctx, floorPrefix+digest+":", s.o.Network)
 	if err != nil {
-		return nil, err
+		return source{}, err
 	}
-	var best *float64
-	var at time.Time
+	var best source
 	for _, r := range rows {
 		var row floorRow
 		f, err := strconv.ParseFloat(strings.TrimPrefix(r.Key, floorPrefix+digest+":"), 64)
 		if err != nil || json.Unmarshal(r.Value, &row) != nil || row.ModelID != space.ModelID {
 			continue
 		}
-		if best == nil || row.ArchivedAt.After(at) {
-			best, at = &f, row.ArchivedAt
+		if best.row == nil || row.ArchivedAt.After(best.row.ArchivedAt) {
+			best = source{floor: &f, row: &row}
 		}
 	}
 	return best, nil

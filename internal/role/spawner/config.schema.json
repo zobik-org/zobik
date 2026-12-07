@@ -137,6 +137,39 @@
       "query_class": "current",
       "storage": "versioned"
     },
+    "promotion_margin": {
+      "description": "The relative difference on an objective metric below which a comparison between two nodes tells no one apart from noise (implementation §4.2).",
+      "type": "number",
+      "minimum": 0,
+      "default": 0.1,
+      "query_class": "current",
+      "storage": "versioned"
+    },
+    "similarity_floor_step": {
+      "description": "How much the decision strategy lowers a node's similarity_floor to widen it and raises it to narrow it (implementation §4.4).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1,
+      "default": 0.05,
+      "query_class": "current",
+      "storage": "versioned"
+    },
+    "max_cost_dispersion": {
+      "description": "The cost_dispersion above which a niche can be heterogeneous (implementation §4.5).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 4,
+      "query_class": "current",
+      "storage": "versioned"
+    },
+    "max_duration_dispersion": {
+      "description": "The duration_dispersion above which a niche can be heterogeneous (implementation §4.5).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 4,
+      "query_class": "current",
+      "storage": "versioned"
+    },
     "artifact_storage_pressure_share": {
       "description": "The fraction of the artifact storage capacity above which the Spawner stamps the storage-pressure key (architecture §2.3, §3.13.3).",
       "type": "number",

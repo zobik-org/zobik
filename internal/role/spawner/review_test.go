@@ -38,11 +38,22 @@ func (f *fixture) await(closes chan *nats.Msg, taskID string, within time.Durati
 // Monitor assembles it, and returns its TaskID.
 func (f *fixture) review(node, targetTopic, reason string) string {
 	f.T.Helper()
-	taskID := uuid.NewString()
+	return f.reviewWith(node, targetTopic, reason, map[string]any{"n_observations": 0, "notice_provenance": 0})
+}
+
+// reviewWith is review with the node's signal vector.
+func (f *fixture) reviewWith(node, targetTopic, reason string, signals map[string]any) string {
+	f.T.Helper()
+	return f.reviewTask(uuid.NewString(), node, targetTopic, reason, signals)
+}
+
+// reviewTask is reviewWith under taskID.
+func (f *fixture) reviewTask(taskID, node, targetTopic, reason string, signals map[string]any) string {
+	f.T.Helper()
 	data := map[string]any{
 		"topic": spawner.TopicReview, "requester_identity": requester, "origin_audience": "operator",
-		"node_id": node, "target_topic": targetTopic, "n_observations": 0, "trigger_reason": reason,
-		"signals":              map[string]any{"n_observations": 0, "notice_provenance": 0},
+		"node_id": node, "target_topic": targetTopic, "n_observations": signals["n_observations"], "trigger_reason": reason,
+		"signals":              signals,
 		"reopens_by_requester": []any{},
 	}
 	e, err := bus.NewEvent(bus.TypeAnnounced, requester, taskID, data)
@@ -164,8 +175,8 @@ func TestReviewFilters(t *testing.T) {
 			map[string]any{"action": "no_action", "reason": "hitl_channel", "snooze_until": snooze}},
 		{"another topic", node, "lookup", "no_demand", bus.TypeFailed,
 			map[string]any{"failure_code": "request_invalid"}},
-		{"unbuilt rule", node, "echo", "low_score", bus.TypeFailed,
-			map[string]any{"failure_code": nil, "failure_reason": "the Spawner does not resolve low_score yet"}},
+		{"unbuilt rule", node, "echo", "low_usage", bus.TypeFailed,
+			map[string]any{"failure_code": nil, "failure_reason": "the Spawner does not resolve low_usage yet"}},
 	} {
 		typ, data := f.await(closes, f.review(c.node, c.topic, c.reason), 30*time.Second)
 		if typ != c.typ {

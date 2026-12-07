@@ -354,6 +354,12 @@ type fixture struct {
 var embeddingModel = map[string]any{"entry": "embeddings", "model": "test", "document_prefix": "", "query_prefix": "", "max_text_size": 256}
 
 func newFixture(t *testing.T, lifetime time.Duration, noCatalog bool, edits ...func(globalconfig.Values)) *fixture {
+	return newFixtureWith(t, lifetime, noCatalog, nil, edits...)
+}
+
+// newFixtureWith is newFixture with the Network Monitor replaced by monitor,
+// if it is not nil.
+func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monitor *fakeMonitor, edits ...func(globalconfig.Values)) *fixture {
 	var modelID string
 	n := testnet.New(t, func(v globalconfig.Values) {
 		testnet.Set(v, map[string]any{
@@ -391,6 +397,11 @@ func newFixture(t *testing.T, lifetime time.Duration, noCatalog bool, edits ...f
 			},
 		})
 	})
+	if monitor != nil {
+		monitor.start(n)
+		n.Start("task_broker", taskbroker.Run)
+		return f
+	}
 	// The Network Monitor answers the point query of the snapshot archiving
 	// asks for (implementation §1.2.4).
 	n.Start("network_monitor", func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {

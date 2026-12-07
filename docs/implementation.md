@@ -1072,17 +1072,21 @@ message ReplyAck {}
 
 **Its parameters live in the Global Configuration**, declared in the schema that comes with the binary (§2.3), all of the current class: `promotion_margin`, `similarity_floor_step`, `max_cost_dispersion` and `max_duration_dispersion`. The list of §2.3 does not enumerate them because they belong to the strategy; another strategy declares its own. `high_win_rate` is in §2.3, because the path of §3.13.4 uses it to decide between archiving and widening.
 
-### 4.1. The objective of each node
+### 4.1. The objective of a comparison
 
-> If `cost_own_p50 > 0` or `cost_subtree_p50 > 0`, the objective is **`cost`** (denominated in `cost_unit`, §2.3). If both are zero, the objective becomes **`duration`**, because there is no other real cost to optimize.
+> If either of the two nodes compared has `cost_own_p50 > 0` or `cost_subtree_p50 > 0`, the objective is **`cost`** (denominated in `cost_unit`, §2.3). If all four are zero, the objective becomes **`duration`**, because there is no other real cost to optimize.
 
-A deterministic node that calls a paid API is compared in `cost_unit` like any other; one that spends no money and opens no subtasks that spend is compared in time. Looking at the subtree too is what keeps an orchestrator with zero own cost and expensive subtasks from being compared only by duration. The predicate is about the metric and not about the type of node, as §3.13.4 requires.
+A deterministic node that calls a paid API is compared in `cost_unit` like any other; two that spend no money and open no subtasks that spend are compared in time. Looking at the subtree too is what keeps an orchestrator with zero own cost and expensive subtasks from being compared only by duration. The predicate is about the metric and not about the type of node, as §3.13.4 requires.
+
+**The objective belongs to the pair and not to the node under review**, because the network minimizes cost (§3.12.2). With the objective of a node that spends nothing, a paid neighbor that is faster would win by duration, and the network would start paying for what it got for free.
 
 ### 4.2. The comparison under tie-break by confidence
 
 §3.13.4 fixes that under tie-break a neighbor wins only by a difference the strategy tells apart from noise, and that a tie archives no one. The default strategy resolves it by **dominance without weights**, with relative margins:
 
 > With objective `cost`, a neighbor beats the node under review if it **improves `cost_per_resolution_own` or `cost_per_resolution_subtree` by more than `promotion_margin` without worsening the other by more than `promotion_margin`**. If neither moves beyond the margin, **`duration_p50` decides, with the same margin**. With objective `duration`, `duration_p50` decides directly. **Within the margin in everything compared, no one wins.**
+
+**Each difference is relative to the value of the node under review**, or, in the face of a vacancy, of the entry it is compared against. Two zero values are equal, and a positive value against a zero one worsens beyond any margin: a node that spends nothing cannot be improved on that metric, and one that starts spending worsens it.
 
 **`promotion_margin` is the margin that separates a real difference from noise**, because what is compared are two estimators with different variances (§3.13.4). It also applies to duration: a latency difference within the noise replaces no one, just like a cost one.
 
@@ -1098,10 +1102,12 @@ A deterministic node that calls a paid API is compared in `cost_unit` like any o
 
 * **An entry that runs is measured with its live signals**, which the Spawner asks for through the point form of `node_query` (§3.12.3). **An archived one is measured with the snapshot of the row of its floor history it would be provisioned with** (§4.6), which is not evaluable if it was written more than `evidence_staleness` ago.
 * **The age discount is binary**: current or not evaluable, without distinguishing axes, even though the cost axis is the one that ages fastest (§3.13.3).
+* **An entry with several instances is measured with that of the floor it would be provisioned with** (§4.6), and a node under review is compared against each running instance of a neighbor, each with its own floor.
+* **A point query that does not close with the vector** makes a node under review abstain, because not being able to look at a neighbor is not knowing that it does not cover the niche (§3.13.4); in the face of a vacancy, which archives no one, the entry is not evaluable.
 
 **In the face of a vacancy**, the candidates are the entries that would have proposed for the task (§3.13.2):
 
-* **Two evaluable entries are ordered with the rule of §4.2.**
+* **Two evaluable entries are ordered with the rule of §4.2.** That rule leaves pairs no comparison separates, so the order is built by rounds: each one takes, among the remaining entries, one no other beats, with the rules below.
 * **Among entries no comparison separates, the one that runs is preferred**, because its evidence is from today; and between two that run or two archived ones, the one with more observations. Here the tie-break by observations does decide, because it chooses what to provision and archives no one.
 * **A non-evaluable entry is chosen only if there is no evaluable one**, and among several such, the one with more observations in its snapshot.
 * **Between entries the rules above leave equal, the one closest to the task wins**, which is the one the auction would award if both ran (§3.7.5). It is what decides between entries that never ran, which have neither live signals nor a snapshot.
@@ -1137,7 +1143,7 @@ A deterministic node that calls a paid API is compared in `cost_unit` like any o
 | `tokens_in_p50`/`tokens_out_p50` do not explain the tail | a prompt inflated in some tasks is not a heterogeneous region—it is the diagnostic axis of §3.12.2 doing what it says it does |
 | `n_observations` ≥ `min_observations` | absent is *not evaluable* (§3.12.2) |
 
-When the objective is `duration` (§4.1), the same conjunction runs over `duration_dispersion` against `max_duration_dispersion`. With the conjunction true, the niche is split only if it also tolerates the cut (§3.13.9).
+When N spends nothing, so that §4.1 over N alone gives `duration`, the same conjunction runs over `duration_dispersion` against `max_duration_dispersion`. With the conjunction true, the niche is split only if it also tolerates the cut (§3.13.9).
 
 **The conjunction carries no radial term.** A dispersion that grows toward the edge of the radius meets the condition of `outer_gradient`, which travels before `high_cost`, `high_latency` and `routine` (§5.6), so that node is narrowed instead of split (§3.12.2).
 
