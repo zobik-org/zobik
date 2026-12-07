@@ -16,9 +16,9 @@
       "minimum": 1
     },
     "reason": {
-      "description": "Why a no_action close had nothing to do, when the cause is not the plain outcome: not_provisioned, the node is not one the Spawner provisioned; hitl_channel, the node serves a hitl_contact_* topic (architecture §3.13.4).",
+      "description": "Why a no_action close had nothing to do, when the cause is not the plain outcome: not_provisioned, the node is not one the Spawner provisioned; hitl_channel, the node serves a hitl_contact_* topic; not_evaluable, a tie-break trigger on a node with too little evidence to compare it (architecture §3.13.4).",
       "type": "string",
-      "enum": ["not_provisioned", "hitl_channel"]
+      "enum": ["not_provisioned", "hitl_channel", "not_evaluable"]
     }
   }
 }

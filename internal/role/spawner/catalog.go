@@ -9,9 +9,9 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
-	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/claim"
 	"zobik.org/zobik/internal/embedding"
 	"zobik.org/zobik/internal/globalconfig"
@@ -179,20 +179,26 @@ func (s *spawner) eligible(ctx context.Context, cat Catalog, e *catalog.Entry, s
 	return !excluded, err
 }
 
-// candidate is a Local Catalog entry that would have proposed for the vacant task.
+// candidate is a Local Catalog entry that would have proposed for the vacant
+// task, with the evidence it is measured with (implementation §4.3).
 type candidate struct {
 	entry      catalog.Entry
 	similarity float64
 	running    bool
+	// evaluable says whether evidence is current and has the observations to
+	// be compared; evidence is the live signals of the instance that runs or
+	// the snapshot of the row it would be provisioned with.
+	evaluable bool
+	evidence  signals
 }
 
 // candidates are the entries of the task's topic that would have proposed for
 // it, with the floor they would be provisioned with (architecture §3.13.2), in
-// the order the decision strategy chooses them (implementation §4.3). Without
-// live signals or snapshots no entry is evaluable: the one that runs goes
-// first, then the closest to the task. failed names the entries whose vector
-// could not be generated.
-func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, ann *bus.Event, entries []catalog.Entry, fleet []Running) (out []candidate, failed []string, err error) {
+// the order the decision strategy chooses them (implementation §4.3). An entry
+// whose current evidence violates the constraint is not a candidate. failed
+// names the entries whose vector could not be generated.
+func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, a *claim.Assignment, entries []catalog.Entry) (out []candidate, failed []string, err error) {
+	ann := a.Announcement
 	status, err := cat.Status(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -205,7 +211,12 @@ func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, a
 	if err := json.Unmarshal(s.head.Load().Values["task_similarity_floor"], &taskFloor); err != nil {
 		return nil, nil, fmt.Errorf("task_similarity_floor: %w", err)
 	}
+	p, err := readStrategy(s.head.Load())
+	if err != nil {
+		return nil, nil, err
+	}
 	round := claim.ReadRound(ann)
+	var sources []source
 	for _, e := range entries {
 		if !claim.Admits(e.AttemptWindow, round) {
 			continue
@@ -223,10 +234,11 @@ func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, a
 		if err != nil {
 			return nil, nil, err
 		}
-		floor, err := s.floor(ctx, cat, e.ArtifactRef)
+		src, err := s.provisioning(ctx, cat, e.ArtifactRef)
 		if err != nil {
 			return nil, nil, err
 		}
+		floor := src.floor
 		if floor == nil {
 			floor = &taskFloor
 		}
@@ -235,21 +247,85 @@ func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, a
 		if !admissible {
 			continue
 		}
-		out = append(out, candidate{entry: e, similarity: sim, running: len(running(fleet, e.ArtifactRef)) > 0})
+		out = append(out, candidate{entry: e, similarity: sim, running: src.instance != nil})
+		sources = append(sources, src)
 	}
-	slices.SortFunc(out, func(a, b candidate) int {
+
+	// An entry that runs is measured with its live signals, all asked
+	// together; an archived one, with its row's snapshot while it is current
+	// (implementation §4.3). A query that does not return the vector leaves the
+	// entry not evaluable.
+	var asked sync.WaitGroup
+	for i := range out {
+		if src := sources[i]; src.instance != nil {
+			asked.Go(func() {
+				if raw := s.pointQuery(ctx, a, *src.instance); raw != nil {
+					out[i].evidence, out[i].evaluable = readSignals(raw), true
+				}
+			})
+		} else if src.row != nil && src.row.Snapshot != nil && time.Since(src.row.ArchivedAt) <= p.evidenceStaleness {
+			out[i].evidence, out[i].evaluable = readSignals(src.row.Snapshot), true
+		}
+	}
+	asked.Wait()
+	kept := out[:0]
+	for _, c := range out {
+		c.evaluable = c.evaluable && p.evaluable(c.evidence)
+		if c.evaluable && !healthy(c.evidence) {
+			log.Printf("spawner: %s is not a candidate: its evidence violates the constraint", c.entry.ArtifactRef)
+			continue
+		}
+		kept = append(kept, c)
+	}
+	return p.order(kept), failed, nil
+}
+
+// order is the vacancy's choice (implementation §4.3): the evaluable entries
+// first, by rounds that each take one no other remaining entry beats; then the
+// rest. Among entries no comparison separates, the one that runs, then the one
+// with more observations, then the closest to the task.
+func (p strategy) order(cs []candidate) []candidate {
+	prefer := func(a, b candidate) int {
 		if a.running != b.running {
 			if a.running {
 				return -1
 			}
 			return 1
 		}
+		if c := cmp.Compare(b.evidence.NObservations, a.evidence.NObservations); c != 0 {
+			return c
+		}
 		if c := cmp.Compare(b.similarity, a.similarity); c != 0 {
 			return c
 		}
 		return strings.Compare(a.entry.ArtifactRef, b.entry.ArtifactRef)
-	})
-	return out, failed, nil
+	}
+	var evaluable, rest []candidate
+	for _, c := range cs {
+		if c.evaluable {
+			evaluable = append(evaluable, c)
+		} else {
+			rest = append(rest, c)
+		}
+	}
+	slices.SortFunc(evaluable, prefer)
+	var out []candidate
+	for len(evaluable) > 0 {
+		pick := 0
+		for i, c := range evaluable {
+			if !slices.ContainsFunc(evaluable, func(o candidate) bool {
+				win, ok := p.beats(o.evidence, c.evidence)
+				return win && ok
+			}) {
+				pick = i
+				break
+			}
+		}
+		out = append(out, evaluable[pick])
+		evaluable = slices.Delete(evaluable, pick, pick+1)
+	}
+	slices.SortFunc(rest, prefer)
+	return append(out, rest...)
 }
 
 // excluded reports whether the entry's floor history records an archiving for

@@ -16,20 +16,23 @@ import (
 // node's signal vector (architecture §3.12.3).
 const TopicNodeQuery = "node_query"
 
-// snapshotWait bounds how long archiving waits for the point query's close;
-// without it, it archives without the snapshot (implementation §1.2.4).
-const snapshotWait = 10 * time.Second
+// pointWait bounds how long the Spawner waits for a point query's close:
+// archiving without it archives without the snapshot (implementation §1.2.4),
+// and a comparison without it lacks that node's live signals (implementation
+// §4.3).
+const pointWait = 10 * time.Second
 
-// snapshot asks the Network Monitor for the node's signal vector through the
-// point form of node_query, before decommissioning it: the Network Monitor
-// lets go of a node when it leaves the roster (implementation §1.2.4). The
+// pointQuery asks the Network Monitor for the node's signal vector through the
+// point form of node_query: before decommissioning it, because the Network
+// Monitor lets go of a node when it leaves the roster (implementation §1.2.4),
+// and to measure a running node in a comparison (implementation §4.3). The
 // query is a subtask of request, the task the Spawner holds—the operator's
-// request or the vacant task—; the renewal holds none, so it passes nil and
-// the query goes in a trace the Spawner opens for it and closes when the query
-// closes (architecture §3.5.1). It returns nil if the query does not close
-// with the vector within snapshotWait: the cheap half-failure of architecture
-// §3.13.3.
-func (s *spawner) snapshot(ctx context.Context, request *claim.Assignment, n Running) json.RawMessage {
+// request, the vacant task or the review—; the renewal holds none, so it
+// passes nil and the query goes in a trace the Spawner opens for it and closes
+// when the query closes (architecture §3.5.1). It returns nil if the query
+// does not close with the vector within pointWait: for archiving, the cheap
+// half-failure of architecture §3.13.3.
+func (s *spawner) pointQuery(ctx context.Context, request *claim.Assignment, n Running) json.RawMessage {
 	taskID := uuid.NewString()
 	data := map[string]any{
 		"topic": TopicNodeQuery, "requester_identity": s.rt.ID,
@@ -48,7 +51,7 @@ func (s *spawner) snapshot(ctx context.Context, request *claim.Assignment, n Run
 	}
 	e, err := bus.NewEvent(bus.TypeAnnounced, s.rt.ID, taskID, data)
 	if err != nil {
-		log.Printf("spawner: the snapshot of %s: %v", n.NodeID, err)
+		log.Printf("spawner: the point query on %s: %v", n.NodeID, err)
 		return nil
 	}
 	if root != nil {
@@ -57,7 +60,7 @@ func (s *spawner) snapshot(ctx context.Context, request *claim.Assignment, n Run
 		e.TraceParent, e.ConfigVersion = request.ChildTraceParent(), request.Assigned.ConfigVersion
 	}
 	if err := e.ValidateTopic(); err != nil {
-		log.Printf("spawner: the snapshot of %s: %v", n.NodeID, err)
+		log.Printf("spawner: the point query on %s: %v", n.NodeID, err)
 		return nil
 	}
 
@@ -70,11 +73,11 @@ func (s *spawner) snapshot(ctx context.Context, request *claim.Assignment, n Run
 		delete(s.queries, taskID)
 		s.qmu.Unlock()
 	}
-	wait, cancel := context.WithTimeout(ctx, snapshotWait)
+	wait, cancel := context.WithTimeout(ctx, pointWait)
 	defer cancel()
 	if err := bus.Publish(wait, s.js, bus.SubjectAnnounced(TopicNodeQuery), e); err != nil {
 		forget()
-		log.Printf("spawner: the snapshot of %s: %v", n.NodeID, err)
+		log.Printf("spawner: the point query on %s: %v", n.NodeID, err)
 		return nil
 	}
 	select {
@@ -89,12 +92,12 @@ func (s *spawner) snapshot(ctx context.Context, request *claim.Assignment, n Run
 		}
 		_ = json.Unmarshal(c.Data, &d) // a field of another type reads as absent
 		if c.Type != bus.TypeCompleted || c.ValidateTopic() != nil || d.Signals == nil {
-			log.Printf("spawner: the snapshot of %s: the query closed %s: %s", n.NodeID, c.Type, d.FailureReason)
+			log.Printf("spawner: the point query on %s: the query closed %s: %s", n.NodeID, c.Type, d.FailureReason)
 			return nil
 		}
 		return d.Signals
 	case <-wait.Done():
-		log.Printf("spawner: the snapshot of %s: the query did not close within %v", n.NodeID, snapshotWait)
+		log.Printf("spawner: the point query on %s: the query did not close within %v", n.NodeID, pointWait)
 		if root == nil {
 			forget()
 			return nil

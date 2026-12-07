@@ -23,13 +23,20 @@ const (
 	provisionPrefix = "provision:"
 )
 
-// niche is the record niche:<topic>: the successive-candidates counter and the
-// capped mark (architecture §3.13.2, §3.13.5). The query that a capped niche
-// holds enters with La contención, so the mark carries no TaskID yet.
+// niche is the record niche:<topic>: the successive-candidates counter, the
+// capped mark and the successive-reviews counter of the no_action backoff,
+// with the TaskID of the review it last counted (architecture §3.13.2,
+// §3.13.5). The query that a capped niche holds enters with La contención, so
+// the mark carries no TaskID yet.
 type niche struct {
 	SuccessiveCandidates int    `json:"successive_candidates"`
 	Capped               bool   `json:"capped"`
 	TaskID               string `json:"task_id,omitempty"`
+	SuccessiveReviews    int    `json:"successive_reviews,omitempty"`
+	CountedReview        string `json:"counted_review,omitempty"`
+	// rev is the revision it was read at, zero if absent: writeNiche writes
+	// only over it, so a concurrent write is not undone.
+	rev int64
 }
 
 // pendingFor is how long a sentinel proposal keeps its task from another one
@@ -108,16 +115,19 @@ func (s *spawner) clearPending(taskID string) {
 	s.vmu.Unlock()
 }
 
-// covered resets the niche of topic, which stopped being vacant: a node other
-// than the Spawner was awarded one of its tasks (architecture §3.13.2).
+// covered resets the vacancy's half of the niche of topic, which stopped being
+// vacant: a node other than the Spawner was awarded one of its tasks
+// (architecture §3.13.2). The successive-reviews counter has its own reset
+// (architecture §3.13.5).
 func (s *spawner) covered(ctx context.Context, topic string) {
 	s.vmu.Lock()
-	_, known := s.niches[topic]
-	delete(s.niches, topic)
-	s.vmu.Unlock()
-	if !known {
+	n, known := s.niches[topic]
+	if !known || (n.SuccessiveCandidates == 0 && !n.Capped) {
+		s.vmu.Unlock()
 		return
 	}
+	delete(s.niches, topic)
+	s.vmu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), opTimeout)
 		defer cancel()
@@ -125,10 +135,19 @@ func (s *spawner) covered(ctx context.Context, topic string) {
 		if err != nil {
 			return
 		}
-		if rev, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, nil); err == nil && ok {
-			if err := cat.DeleteRecord(ctx, s.o.Network, nichePrefix+topic, rev); err != nil && !errors.Is(err, catalog.ErrPrecondition) {
-				log.Printf("spawner: resetting the niche %s: %v", topic, err)
-			}
+		cur, err := s.readNiche(ctx, cat, topic)
+		if err != nil || cur.rev == 0 {
+			return
+		}
+		if cur.SuccessiveReviews > 0 {
+			err = s.writeNiche(ctx, cat, topic, niche{SuccessiveReviews: cur.SuccessiveReviews, CountedReview: cur.CountedReview, rev: cur.rev})
+		} else if err = cat.DeleteRecord(ctx, s.o.Network, nichePrefix+topic, cur.rev); err == nil {
+			s.vmu.Lock()
+			delete(s.niches, topic)
+			s.vmu.Unlock()
+		}
+		if err != nil && !errors.Is(err, catalog.ErrPrecondition) {
+			log.Printf("spawner: resetting the niche %s: %v", topic, err)
 		}
 	}()
 }
@@ -161,10 +180,11 @@ func (s *spawner) loadNiches(ctx context.Context) {
 // authoritative copy, and caches it.
 func (s *spawner) readNiche(ctx context.Context, cat Catalog, topic string) (niche, error) {
 	var n niche
-	_, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, &n)
+	rev, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, &n)
 	if err != nil {
 		return n, err
 	}
+	n.rev = rev
 	s.vmu.Lock()
 	if ok {
 		s.niches[topic] = n
@@ -175,8 +195,11 @@ func (s *spawner) readNiche(ctx context.Context, cat Catalog, topic string) (nic
 	return n, nil
 }
 
+// writeNiche writes the niche over the revision it was read at, or only if
+// absent: a write that happened since fails it with catalog.ErrPrecondition.
 func (s *spawner) writeNiche(ctx context.Context, cat Catalog, topic string, n niche) error {
-	if err := cat.PutRecord(ctx, s.o.Network, nichePrefix+topic, n, catalog.Write{}); err != nil {
+	w := catalog.Write{IfAbsent: n.rev == 0, IfMatch: n.rev}
+	if err := cat.PutRecord(ctx, s.o.Network, nichePrefix+topic, n, w); err != nil {
 		return err
 	}
 	s.vmu.Lock()
@@ -268,7 +291,7 @@ func (s *spawner) resolveVacancy(ctx context.Context, x act) error {
 
 	// Does the needed node already exist? Among the entries that would have
 	// proposed, the best one (architecture §3.13.2, implementation §4.3).
-	candidates, failed, err := s.candidates(ctx, cat, space.ModelID, a.Announcement, entries, fleet)
+	candidates, failed, err := s.candidates(ctx, cat, space.ModelID, a, entries)
 	if err != nil {
 		return err
 	}

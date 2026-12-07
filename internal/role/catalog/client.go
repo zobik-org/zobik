@@ -209,10 +209,12 @@ func (c *Client) Records(ctx context.Context, prefix, network string) ([]Record,
 // ErrPrecondition is a conditional write whose condition does not hold: 412.
 var ErrPrecondition = errors.New("catalog: the condition does not hold")
 
-// Write is how PutRecord writes: IfAbsent is the write-if-absent, and Expires,
-// if not zero, the record's lifetime (implementation §1.2.11).
+// Write is how PutRecord writes: IfAbsent is the write-if-absent, IfMatch, if
+// not zero, writes only over that revision, and Expires, if not zero, the
+// record's lifetime (implementation §1.2.11).
 type Write struct {
 	IfAbsent bool
+	IfMatch  int64
 	Expires  time.Duration
 }
 
@@ -225,6 +227,9 @@ func (c *Client) PutRecord(ctx context.Context, network, key string, value any, 
 	header := http.Header{}
 	if w.IfAbsent {
 		header.Set("If-None-Match", "*")
+	}
+	if w.IfMatch != 0 {
+		header.Set("If-Match", strconv.Quote(strconv.FormatInt(w.IfMatch, 10)))
 	}
 	_, err := c.call(ctx, http.MethodPut, path, header, value, nil, http.StatusNoContent)
 	if IsStatus(err, http.StatusPreconditionFailed) {
