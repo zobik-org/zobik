@@ -300,25 +300,27 @@ func (s *spawner) provisionCandidate(ctx context.Context, cat Catalog, a *claim.
 		}
 	}
 
+	full := false
 	for _, c := range choices {
 		node, err := s.bringUp(ctx, cat, upRequest{entry: c.entry, request: a, noEvict: true})
 		var r *Refusal
 		if errors.As(err, &r) {
-			if r.Code == CodeCapacityExhausted {
-				return nothing(ReasonCapacityExhausted)
-			}
+			// Another choice may need less memory (architecture §3.13.10).
+			full = full || r.Code == CodeCapacityExhausted
 			log.Printf("spawner: %s: %s is not provisionable: %s", a.TaskID, c.entry.ArtifactRef, r.Reason)
 			continue
 		}
 		if err != nil {
 			return outcome{}, err
 		}
+		// Without its mark the candidate would escape the expiry and the cap
+		// (implementation §1.2.4), so it does not stay up unmarked.
 		if err := cat.PutRecord(ctx, s.o.Network, candidatePrefix+node.ID, candidateMark{Topic: n.Topic}, catalog.Write{}); err != nil {
-			log.Printf("spawner: marking the candidate %s: %v", node.ID, err)
+			s.takeDown(ctx, node.ID)
+			return outcome{}, fmt.Errorf("marking the candidate %s: %w", node.ID, err)
 		}
 		if replacement {
-			ni.SuccessiveCandidates++
-			err = s.writeNiche(ctx, cat, n.Topic, ni)
+			err = s.countCandidate(ctx, cat, n.Topic)
 		} else {
 			_, err = s.countReview(ctx, cat, a.TaskID, n.Topic)
 		}
@@ -328,7 +330,41 @@ func (s *spawner) provisionCandidate(ctx context.Context, cat Catalog, a *claim.
 		log.Printf("spawner: %s on %s: provisioned %s as candidate %s", a.TaskID, n.NodeID, c.entry.ArtifactRef, node.ID)
 		return s.snoozed()
 	}
+	if full {
+		return nothing(ReasonCapacityExhausted)
+	}
 	return nothing(ReasonNoCandidate)
+}
+
+// countCandidate counts a replacement candidate toward
+// max_successive_candidates (architecture §3.13.5), reading the niche again
+// if a write happened since.
+func (s *spawner) countCandidate(ctx context.Context, cat Catalog, topic string) (err error) {
+	for range 5 {
+		var ni niche
+		if ni, err = s.readNiche(ctx, cat, topic); err != nil {
+			return err
+		}
+		ni.SuccessiveCandidates++
+		if err = s.writeNiche(ctx, cat, topic, ni); !errors.Is(err, catalog.ErrPrecondition) {
+			return err
+		}
+	}
+	return err
+}
+
+// takeDown decommissions a node just brought up that cannot stay: it never
+// ran, so it leaves no row in the floor history.
+func (s *spawner) takeDown(ctx context.Context, nodeID string) {
+	fleet, err := s.o.Driver.Fleet(ctx)
+	if err == nil {
+		if i := indexNode(fleet, nodeID); i >= 0 {
+			err = s.o.Driver.Decommission(ctx, fleet[i])
+		}
+	}
+	if err != nil {
+		log.Printf("spawner: taking down %s: %v", nodeID, err)
+	}
 }
 
 // snoozed is the close of a review with a trial maturing: snoozed for
