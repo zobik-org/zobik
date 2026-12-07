@@ -27,12 +27,31 @@ import (
 type fakeMonitor struct {
 	mu      sync.Mutex
 	vectors map[string]map[string]any
+	// assignments is each node's topic_assignments, zero if absent.
+	assignments map[string]int
 }
 
 func (m *fakeMonitor) set(node string, v map[string]any) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.vectors[node] = v
+}
+
+// assign sets the node's topic_assignments.
+func (m *fakeMonitor) assign(node string, n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.assignments[node] = n
+}
+
+// topicAssignments is the node's topic_assignments; zero without a fake.
+func (m *fakeMonitor) topicAssignments(node string) int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.assignments[node]
 }
 
 func (m *fakeMonitor) start(n *testnet.Net) {
@@ -84,11 +103,12 @@ func (m *fakeMonitor) start(n *testnet.Net) {
 				json.Unmarshal(a.Announcement.Data, &req)
 				m.mu.Lock()
 				v, ok := m.vectors[req.NodeID]
+				assignments := m.assignments[req.NodeID]
 				m.mu.Unlock()
 				if !ok {
 					err = c.Fail(ctx, a, "request_invalid", req.NodeID+" is not a node the Spawner provisioned")
 				} else {
-					err = c.Complete(ctx, a, map[string]any{"node_id": req.NodeID, "target_topic": req.TargetTopic, "signals": v})
+					err = c.Complete(ctx, a, map[string]any{"node_id": req.NodeID, "target_topic": req.TargetTopic, "signals": v, "topic_assignments": assignments})
 				}
 				if err != nil {
 					log.Printf("fake network_monitor: %v", err)
@@ -131,7 +151,7 @@ type comparison struct {
 }
 
 func newComparison(t *testing.T, edits ...func(globalconfig.Values)) *comparison {
-	m := &fakeMonitor{vectors: map[string]map[string]any{}}
+	m := &fakeMonitor{vectors: map[string]map[string]any{}, assignments: map[string]int{}}
 	f := newFixtureWith(t, time.Hour, false, m, append([]func(globalconfig.Values){fast}, edits...)...)
 	f.failures = f.Tap(bus.TypeFailed + "." + requester + ".>")
 	f.driver.vectors["under"], f.driver.vectors["near"], f.driver.vectors["nearer"], f.driver.vectors["far"] =
@@ -191,7 +211,7 @@ func TestWinningNeighbor(t *testing.T) {
 	bad := vector(10, -0.1, 0.1, 100)
 
 	typ, data := c.reviewed("low_score", bad)
-	if typ != bus.TypeFailed || data["failure_reason"] != "the Spawner does not provision replacement candidates yet" {
+	if typ != bus.TypeCompleted || data["reason"] != spawner.ReasonNoCandidate || !c.running("UNDER") {
 		t.Fatalf("a narrower neighbor: %s %v", typ, data)
 	}
 
@@ -288,9 +308,9 @@ func TestPairObjective(t *testing.T) {
 }
 
 // Under tie-break, an N that is not evaluable closes no_action with
-// not_evaluable; without a neighbor, the review would provision an
-// exploration candidate; a neighbor whose signals cannot be read makes it
-// abstain (architecture §3.13.4).
+// not_evaluable; without a neighbor and without an archived entry that beats
+// it, no_action with no_candidate; a neighbor whose signals cannot be read
+// makes it abstain (architecture §3.13.4).
 func TestTieBreakWithoutComparison(t *testing.T) {
 	c := newComparison(t)
 	c.node("UNDER", under, 0.5, nil)
@@ -300,7 +320,7 @@ func TestTieBreakWithoutComparison(t *testing.T) {
 	if typ, data := c.reviewed("routine", immatureVector(2)); typ != bus.TypeCompleted || data["reason"] != spawner.ReasonNotEvaluable {
 		t.Errorf("not evaluable: %s %v", typ, data)
 	}
-	if typ, data := c.reviewed("routine", healthy); typ != bus.TypeFailed || data["failure_reason"] != "the Spawner does not provision exploration candidates yet" {
+	if typ, data := c.reviewed("routine", healthy); typ != bus.TypeCompleted || data["reason"] != spawner.ReasonNoCandidate {
 		t.Errorf("no neighbor: %s %v", typ, data)
 	}
 	c.node("UUNREAD", near, 0.5, nil)

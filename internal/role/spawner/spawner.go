@@ -93,6 +93,9 @@ type Running struct {
 	// it was brought up (architecture §3.13.10).
 	MemoryMB    int64
 	Provisioned time.Time
+	// EgressGrants are the egress_registry entries it reaches (architecture
+	// §3.16.3).
+	EgressGrants []signing.Grant
 }
 
 // Driver is the deployment platform the Spawner provisions on (architecture

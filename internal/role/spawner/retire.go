@@ -174,14 +174,29 @@ func floorKey(digest string, floor float64) string {
 // before decommissioning it, as a subtask of request, the task the Spawner
 // holds; with none, the renewal's, in a trace the Spawner opens for it
 // (implementation §1.2.4). It removes the presence mark and the engine's image of each entry
-// no instance of which remains, and returns the archived node_ids.
+// no instance of which remains, and the candidate mark of each node
+// (implementation §1.2.4), and returns the archived node_ids.
 func (s *spawner) archive(ctx context.Context, cat Catalog, request *claim.Assignment, nodes []Running, reason string) ([]string, error) {
+	return s.archiveRead(ctx, cat, request, nodes, reason, nil)
+}
+
+// archiveRead is archive with the snapshots already read, one per node; a nil
+// one is asked for.
+func (s *spawner) archiveRead(ctx context.Context, cat Catalog, request *claim.Assignment, nodes []Running, reason string, read []json.RawMessage) ([]string, error) {
 	// The queries go out together, so archiving several nodes waits for one
 	// pointWait and not for one per node.
 	snapshots := make([]json.RawMessage, len(nodes))
 	var asked sync.WaitGroup
 	for i, n := range nodes {
-		asked.Go(func() { snapshots[i] = s.pointQuery(ctx, request, n) })
+		if i < len(read) && read[i] != nil {
+			snapshots[i] = read[i]
+			continue
+		}
+		asked.Go(func() {
+			if r := s.pointQuery(ctx, request, n); r != nil {
+				snapshots[i] = r.Signals
+			}
+		})
 	}
 	asked.Wait()
 	ids := []string{}
@@ -209,6 +224,7 @@ func (s *spawner) archive(ctx context.Context, cat Catalog, request *claim.Assig
 			return nil, err
 		}
 		digests[n.ArtifactRef] = true
+		s.unmark(ctx, cat, n.NodeID)
 	}
 	for digest := range digests {
 		if len(running(fleet, digest)) > 0 {

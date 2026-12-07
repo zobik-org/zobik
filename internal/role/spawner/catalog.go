@@ -260,7 +260,7 @@ func (s *spawner) candidates(ctx context.Context, cat Catalog, modelID string, a
 		if src := sources[i]; src.instance != nil {
 			asked.Go(func() {
 				if raw := s.pointQuery(ctx, a, *src.instance); raw != nil {
-					out[i].evidence, out[i].evaluable = readSignals(raw), true
+					out[i].evidence, out[i].evaluable = readSignals(raw.Signals), true
 				}
 			})
 		} else if src.row != nil && src.row.Snapshot != nil && time.Since(src.row.ArchivedAt) <= p.evidenceStaleness {

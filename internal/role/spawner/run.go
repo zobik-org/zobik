@@ -453,6 +453,9 @@ type upRequest struct {
 	proof        string
 	grants       []signing.Association
 	request      *claim.Assignment
+	// noEvict refuses with capacity_exhausted instead of evicting: a
+	// lifecycle candidate evicts no one (architecture §3.13.10).
+	noEvict bool
 }
 
 // bringUp provisions a node of the entry, after the validation of whoever
@@ -491,7 +494,13 @@ func (s *spawner) bringUp(ctx context.Context, cat Catalog, r upRequest) (*Node,
 		Proof: r.proof, ProvisionGrants: r.grants, MemoryMB: memory.MemoryRequired,
 		Floor: floor,
 	}
-	if err := s.makeRoom(ctx, cat, r.request, p); err != nil {
+	if r.noEvict {
+		if short, err := s.o.Driver.Shortfall(ctx, p); err != nil {
+			return nil, err
+		} else if short > 0 {
+			return nil, Refuse(CodeCapacityExhausted, "the fleet lacks %d MB, and a candidate evicts no one", short)
+		}
+	} else if err := s.makeRoom(ctx, cat, r.request, p); err != nil {
 		return nil, err
 	}
 	node, err := s.provisionRetrying(ctx, p)

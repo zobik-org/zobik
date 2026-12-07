@@ -131,9 +131,10 @@ func TestPointForm(t *testing.T) {
 		NodeID      string                     `json:"node_id"`
 		TargetTopic string                     `json:"target_topic"`
 		Signals     map[string]json.RawMessage `json:"signals"`
+		Assignments *int                       `json:"topic_assignments"`
 	}
 	json.Unmarshal(e.Data, &d)
-	if d.NodeID != "UA" || d.TargetTopic != "spare" || string(d.Signals["n_observations"]) != "0" {
+	if d.NodeID != "UA" || d.TargetTopic != "spare" || string(d.Signals["n_observations"]) != "0" || d.Assignments == nil || *d.Assignments != 0 {
 		t.Fatalf("close %s", e.Data)
 	}
 	if _, ok := d.Signals["score"]; ok {

@@ -35,6 +35,7 @@ func readSignals(raw json.RawMessage) signals {
 // implementation §4).
 type strategy struct {
 	minObservations   int
+	maxMaturation     int
 	evidenceStaleness time.Duration
 	promotionMargin   float64
 }
@@ -47,6 +48,9 @@ func readStrategy(head *globalconfig.Record) (strategy, error) {
 	if err := json.Unmarshal(head.Values["promotion_margin"], &p.promotionMargin); err != nil {
 		return p, fmt.Errorf("promotion_margin: %w", err)
 	}
+	if err := json.Unmarshal(head.Values["max_candidate_maturation"], &p.maxMaturation); err != nil {
+		return p, fmt.Errorf("max_candidate_maturation: %w", err)
+	}
 	return p, nil
 }
 
@@ -56,11 +60,11 @@ func (p strategy) evaluable(v signals) bool {
 	return v.NObservations >= p.minObservations && v.Margin != nil
 }
 
-// maturing reports whether a node below min_observations keeps a trial open
-// (architecture §3.13.5). The deadline of max_candidate_maturation enters with
-// the candidates, so until then every such node is maturing.
-func (p strategy) maturing(v signals) bool {
-	return v.NObservations < p.minObservations
+// maturing reports whether a node keeps a trial open: below min_observations
+// and with fewer than max_candidate_maturation assignments on its topic since
+// it was provisioned (architecture §3.13.5).
+func (p strategy) maturing(v signals, topicAssignments int) bool {
+	return v.NObservations < p.minObservations && topicAssignments < p.maxMaturation
 }
 
 // healthy reports whether the vector satisfies the constraint score ≥

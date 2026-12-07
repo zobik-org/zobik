@@ -16,6 +16,13 @@ import (
 // node's signal vector (architecture §3.12.3).
 const TopicNodeQuery = "node_query"
 
+// reading is what the point form returns of a node: its signal vector and its
+// topic_assignments (architecture §3.12.3).
+type reading struct {
+	Signals          json.RawMessage `json:"signals"`
+	TopicAssignments int             `json:"topic_assignments"`
+}
+
 // pointWait bounds how long the Spawner waits for a point query's close:
 // archiving without it archives without the snapshot (implementation §1.2.4),
 // and a comparison without it lacks that node's live signals (implementation
@@ -32,7 +39,7 @@ const pointWait = 10 * time.Second
 // when the query closes (architecture §3.5.1). It returns nil if the query
 // does not close with the vector within pointWait: for archiving, the cheap
 // half-failure of architecture §3.13.3.
-func (s *spawner) pointQuery(ctx context.Context, request *claim.Assignment, n Running) json.RawMessage {
+func (s *spawner) pointQuery(ctx context.Context, request *claim.Assignment, n Running) *reading {
 	taskID := uuid.NewString()
 	data := map[string]any{
 		"topic": TopicNodeQuery, "requester_identity": s.rt.ID,
@@ -87,15 +94,15 @@ func (s *spawner) pointQuery(ctx context.Context, request *claim.Assignment, n R
 			s.closeRoot(ctx, root, n)
 		}
 		var d struct {
-			Signals       json.RawMessage `json:"signals"`
-			FailureReason string          `json:"failure_reason"`
+			reading
+			FailureReason string `json:"failure_reason"`
 		}
 		_ = json.Unmarshal(c.Data, &d) // a field of another type reads as absent
 		if c.Type != bus.TypeCompleted || c.ValidateTopic() != nil || d.Signals == nil {
 			log.Printf("spawner: the point query on %s: the query closed %s: %s", n.NodeID, c.Type, d.FailureReason)
 			return nil
 		}
-		return d.Signals
+		return &d.reading
 	case <-wait.Done():
 		log.Printf("spawner: the point query on %s: the query did not close within %v", n.NodeID, pointWait)
 		if root == nil {

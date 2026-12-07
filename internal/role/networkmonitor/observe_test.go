@@ -310,7 +310,8 @@ func TestObservationGap(t *testing.T) {
 }
 
 // A change to the topic's roster restarts the count of assignments since the
-// change on all its nodes (implementation §5.4).
+// change on all its nodes (implementation §5.4), and leaves the count since
+// each node entered the roster as it was (implementation §1.2.8).
 func TestRosterChange(t *testing.T) {
 	o := newObserver(t, nodeA, nodeB)
 	o.work(nodeA, bus.TypeCompleted, 0.01)
@@ -326,5 +327,11 @@ func TestRosterChange(t *testing.T) {
 	// The signal keeps its window: only the trigger waits.
 	if len(a.Usage) != 3 {
 		t.Errorf("nodeA's usage window has %d assignments", len(a.Usage))
+	}
+	if a.TopicAssignments != 3 {
+		t.Errorf("nodeA's topic_assignments is %d", a.TopicAssignments)
+	}
+	if c := o.await(nodeC, func(a *networkmonitor.Aggregate) bool { return a.SinceRoster == 1 }); c.TopicAssignments != 1 {
+		t.Errorf("nodeC's topic_assignments is %d", c.TopicAssignments)
 	}
 }
