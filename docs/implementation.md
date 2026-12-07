@@ -1074,7 +1074,7 @@ message ReplyAck {}
 
 ### 4.1. The objective of a comparison
 
-> If either of the two nodes compared has `cost_own_p50 > 0` or `cost_subtree_p50 > 0`, the objective is **`cost`** (denominated in `cost_unit`, §2.3). If all four are zero, the objective becomes **`duration`**, because there is no other real cost to optimize.
+> If either of the two nodes compared has `cost_own_p50 > 0` or `cost_subtree_p50 > 0`, the objective is **`cost`** (denominated in `cost_unit`, §2.3). If none of them is positive, the objective becomes **`duration`**, because there is no other real cost to optimize.
 
 A deterministic node that calls a paid API is compared in `cost_unit` like any other; two that spend no money and open no subtasks that spend are compared in time. Looking at the subtree too is what keeps an orchestrator with zero own cost and expensive subtasks from being compared only by duration. The predicate is about the metric and not about the type of node, as §3.13.4 requires.
 

@@ -34,6 +34,9 @@ type niche struct {
 	TaskID               string `json:"task_id,omitempty"`
 	SuccessiveReviews    int    `json:"successive_reviews,omitempty"`
 	CountedReview        string `json:"counted_review,omitempty"`
+	// rev is the revision it was read at, zero if absent: writeNiche writes
+	// only over it, so a concurrent write is not undone.
+	rev int64
 }
 
 // pendingFor is how long a sentinel proposal keeps its task from another one
@@ -132,15 +135,16 @@ func (s *spawner) covered(ctx context.Context, topic string) {
 		if err != nil {
 			return
 		}
-		var cur niche
-		rev, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, &cur)
-		if err != nil || !ok {
+		cur, err := s.readNiche(ctx, cat, topic)
+		if err != nil || cur.rev == 0 {
 			return
 		}
 		if cur.SuccessiveReviews > 0 {
-			err = s.writeNiche(ctx, cat, topic, niche{SuccessiveReviews: cur.SuccessiveReviews, CountedReview: cur.CountedReview})
-		} else {
-			err = cat.DeleteRecord(ctx, s.o.Network, nichePrefix+topic, rev)
+			err = s.writeNiche(ctx, cat, topic, niche{SuccessiveReviews: cur.SuccessiveReviews, CountedReview: cur.CountedReview, rev: cur.rev})
+		} else if err = cat.DeleteRecord(ctx, s.o.Network, nichePrefix+topic, cur.rev); err == nil {
+			s.vmu.Lock()
+			delete(s.niches, topic)
+			s.vmu.Unlock()
 		}
 		if err != nil && !errors.Is(err, catalog.ErrPrecondition) {
 			log.Printf("spawner: resetting the niche %s: %v", topic, err)
@@ -176,10 +180,11 @@ func (s *spawner) loadNiches(ctx context.Context) {
 // authoritative copy, and caches it.
 func (s *spawner) readNiche(ctx context.Context, cat Catalog, topic string) (niche, error) {
 	var n niche
-	_, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, &n)
+	rev, ok, err := cat.Record(ctx, s.o.Network, nichePrefix+topic, &n)
 	if err != nil {
 		return n, err
 	}
+	n.rev = rev
 	s.vmu.Lock()
 	if ok {
 		s.niches[topic] = n
@@ -190,8 +195,11 @@ func (s *spawner) readNiche(ctx context.Context, cat Catalog, topic string) (nic
 	return n, nil
 }
 
+// writeNiche writes the niche over the revision it was read at, or only if
+// absent: a write that happened since fails it with catalog.ErrPrecondition.
 func (s *spawner) writeNiche(ctx context.Context, cat Catalog, topic string, n niche) error {
-	if err := cat.PutRecord(ctx, s.o.Network, nichePrefix+topic, n, catalog.Write{}); err != nil {
+	w := catalog.Write{IfAbsent: n.rev == 0, IfMatch: n.rev}
+	if err := cat.PutRecord(ctx, s.o.Network, nichePrefix+topic, n, w); err != nil {
 		return err
 	}
 	s.vmu.Lock()

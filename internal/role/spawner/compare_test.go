@@ -214,9 +214,9 @@ func TestWinningNeighbor(t *testing.T) {
 	}
 }
 
-// A pair still maturing snoozes the review for node_review_snooze; a neighbor
-// that beats N archives it even with that trial open (architecture §3.13.4,
-// §3.13.5).
+// A pair still maturing snoozes the review for node_review_snooze, whichever
+// of the two is maturing; a neighbor that beats N archives it even with that
+// trial open (architecture §3.13.4, §3.13.5).
 func TestImmatureNeighbor(t *testing.T) {
 	c := newComparison(t)
 	c.node("UNDER", under, 0.5, nil)
@@ -228,6 +228,9 @@ func TestImmatureNeighbor(t *testing.T) {
 		t.Fatalf("immature: %s %v", typ, data)
 	}
 	c.node("UHEALTHY", nearer, 0.5, vector(10, 0.1, 1, 100))
+	if typ, data := c.reviewed("low_score", immatureVector(3)); typ != bus.TypeCompleted || data["action"] != spawner.ActionSnoozed {
+		t.Fatalf("N maturing: %s %v", typ, data)
+	}
 	if typ, data := c.reviewed("low_score", bad); typ != bus.TypeCompleted || data["action"] != spawner.ActionArchived {
 		t.Fatalf("with a winner: %s %v", typ, data)
 	}

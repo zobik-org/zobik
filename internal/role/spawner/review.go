@@ -161,14 +161,21 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 		asked.Go(func() { live[i] = s.pointQuery(ctx, a, m) })
 	}
 	asked.Wait()
-	var immature, covered bool
 	for i, m := range neighbors {
 		if live[i] == nil {
 			return failed(fmt.Errorf("abstaining: the signals of the neighbor %s could not be read", m.NodeID)), nil
 		}
+	}
+	// A pair with either of the two not evaluable is not compared, and it
+	// keeps a trial open while either is maturing (architecture §3.13.4,
+	// §3.13.5). Under tie-break N is evaluable here; under disqualification
+	// the Network Monitor emits low_score only on an evaluable node, but the
+	// rule is the pair's.
+	var immature, covered bool
+	for i, m := range neighbors {
 		mv := readSignals(live[i])
-		if !p.evaluable(mv) {
-			immature = immature || p.maturing(mv)
+		if !p.evaluable(mv) || !p.evaluable(nv) {
+			immature = immature || p.maturing(mv) || p.maturing(nv)
 			continue
 		}
 		// A neighbor that violates the constraint never wins, and one with a

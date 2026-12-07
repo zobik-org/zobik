@@ -172,6 +172,10 @@ func (c *fakeCatalog) PutRecord(_ context.Context, network, key string, value an
 		c.mu.Unlock()
 		return catalog.ErrPrecondition
 	}
+	if r := c.live(k); w.IfMatch != 0 && (r == nil || r.revision != w.IfMatch) {
+		c.mu.Unlock()
+		return catalog.ErrPrecondition
+	}
 	b, _ := json.Marshal(value)
 	c.rev++
 	r := &record{value: b, revision: c.rev}
