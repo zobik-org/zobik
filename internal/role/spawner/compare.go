@@ -20,6 +20,7 @@ type signals struct {
 	CostPerResolutionOwn     *float64 `json:"cost_per_resolution_own"`
 	CostPerResolutionSubtree *float64 `json:"cost_per_resolution_subtree"`
 	DurationP50              *float64 `json:"duration_p50"`
+	WinRate                  *float64 `json:"win_rate"`
 }
 
 // readSignals reads a vector; one that does not parse is not evaluable.
@@ -71,6 +72,13 @@ func (p strategy) maturing(v signals, topicAssignments int) bool {
 // score_floor (architecture §3.12.2).
 func healthy(v signals) bool {
 	return v.Margin != nil && *v.Margin >= 0
+}
+
+// violates reports whether the vector shows the constraint broken: an
+// undefined margin is no evidence of it (architecture §3.12.2,
+// implementation §4.4).
+func violates(v signals) bool {
+	return v.Margin != nil && *v.Margin < 0
 }
 
 // spends reports whether the node has a real cost (implementation §4.1).

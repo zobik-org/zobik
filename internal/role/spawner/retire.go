@@ -256,7 +256,7 @@ func running(fleet []Running, digest string) []Running {
 }
 
 // floor is the similarity_floor a new instance of digest competes with: that
-// of an instance already running, or that of the most recent row of the floor
+// of the instance provisioned most recently among those running, or that of the most recent row of the floor
 // history in the current vector space; nil without either, which is
 // task_similarity_floor (architecture §3.13.3, implementation §4.6).
 func (s *spawner) floor(ctx context.Context, cat Catalog, digest string) (*float64, error) {
@@ -279,7 +279,15 @@ func (s *spawner) provisioning(ctx context.Context, cat Catalog, digest string) 
 		return source{}, err
 	}
 	if same := running(fleet, digest); len(same) > 0 {
-		n := slices.MinFunc(same, func(a, b Running) int { return strings.Compare(a.NodeID, b.NodeID) })
+		// Several floors run while a widening competes or a narrowing waits
+		// for its instance, and the newest is where the lifecycle is going
+		// (implementation §4.6).
+		n := slices.MaxFunc(same, func(a, b Running) int {
+			if c := a.Provisioned.Compare(b.Provisioned); c != 0 {
+				return c
+			}
+			return strings.Compare(b.NodeID, a.NodeID)
+		})
 		return source{floor: &n.SimilarityFloor, instance: &n}, nil
 	}
 	space, err := embedding.Resolve(s.head.Load().Values)

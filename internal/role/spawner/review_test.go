@@ -176,8 +176,8 @@ func TestReviewFilters(t *testing.T) {
 			map[string]any{"action": "no_action", "reason": "hitl_channel", "snooze_until": snooze}},
 		{"another topic", node, "lookup", "no_demand", bus.TypeFailed,
 			map[string]any{"failure_code": "request_invalid"}},
-		{"unbuilt rule", node, "echo", "low_usage", bus.TypeFailed,
-			map[string]any{"failure_code": nil, "failure_reason": "the Spawner does not resolve low_usage yet"}},
+		{"unbuilt rule", node, "echo", "memory_exhausted", bus.TypeFailed,
+			map[string]any{"failure_code": nil, "failure_reason": "the Spawner does not resolve memory_exhausted yet"}},
 	} {
 		typ, data := f.await(closes, f.review(c.node, c.topic, c.reason), 30*time.Second)
 		if typ != c.typ {

@@ -196,6 +196,8 @@ On Windows and macOS there is also a hard cut, that of the engine's VM (§6), wh
 
 **The Spawner closes a vacant query when it sees its re-announcement** (§3.13.2), because that is when it knows the round went without a proposal, and by then the re-announced round is open. A channel that wins that round holds a task the close ends: the requester has already reopened, so the channel's answer reaches no attempt it waits on, and the person sees the query again in the next one. It costs a repetition within a single auction, and avoiding it would require the Spawner to see the auction close, which the Task Broker does not publish.
 
+**An instance is ready when the act that creates it completes**, with both containers running. Narrowing and the reservation raise archive N right after (§3.13.4, §3.13.10): the new instance runs the artifact N already runs, so the act completing is the evidence that it starts.
+
 **Archiving a node removes it with its volumes** (§3.13.3). The Spawner stops the Integration Sidecar, which cuts the session, closes the tasks the node holds with `logic_container_lost` (§3.6.1) and publishes what its outbox holds before exiting (§3.6.4); then it removes both containers and both volumes. It does not wait for the node to be free. A channel's decommissioning is a draining instead (§3.13.8).
 
 **The snapshot is requested before decommissioning**, when archiving without a `node_review` in hand (§3.13.3): on `remove` and `veto` (§3.13.8) and on eviction (§3.13.10). The Network Monitor deletes a node's key when it sees it leave the roster (§1.2.8), so a point query after the decommissioning finds nothing.
@@ -1130,6 +1132,8 @@ A deterministic node that calls a paid API is compared in `cost_unit` like any o
 
 **A single step for both directions.** The step fixes the resolution with which the floor is calibrated, and that resolution does not depend on which way it moves. With the same step, moreover, widening a narrowed instance brings it back exactly to the abandoned floor, whose row is the one the rule that prevents undoing a current narrowing consults (§3.13.4).
 
+**The moved floor is rounded to `similarity_precision_decimals`**, the precision at which the Task Broker judges a similarity against it (§3.7.5). Adding the step in binary floating point leaves values such as `0.7500000000000001`: one floor would take two rows in the floor history, and the comparison with the abandoned floor would fail by a digit. That rule reads only the rows of the current `model_id`, the only ones a provisioning chooses (§3.13.3).
+
 **Widening consumes `margin`.** It makes the node compete further from its `capability_text`, which predictably degrades quality there, and `margin` is how much quality is available to trade for cost (§3.12.2). With a negative `margin` §3.13.4 already archives N; with an undefined `margin`—N has few observations, which is typical of a node its floor silences—the widening proceeds, because there is no evidence of bad quality and the candidate is measured anyway.
 
 **`similarity_floor_step` is additive and dimensionless.** Additive because the floor is a threshold on the cosine scale, which is not a ratio scale, so adding is the only operation that makes sense there; dimensionless, in the floor's units. Convergence comes from the evidence and not from the parameter: each widening that replaces N did so by winning the new tasks, so the floor goes down while that keeps happening, and each narrowing raises the floor while the edge performs worse than the center (§5.3). Nor are caps needed: the low-floor end finishes in archiving, a legitimate and reversible outcome, and at the high-floor end the outer group stops gathering `min_observations` and the narrowing stops (§3.12.2).
@@ -1160,6 +1164,8 @@ When N spends nothing, so that §4.1 over N alone gives `duration`, the same con
 §3.13.3 fixes that the floor of an entry that has already run in the network comes from its history, and that a row of a `model_id` that is not the current one is not chosen. The default strategy chooses, among the eligible rows, **that of the most recent archiving**.
 
 **The most recent one is that of the last floor left standing.** When a widening replaces N, the narrow floor is archived while the widened one keeps running, so if the widened one is later archived too, its row is the most recent. The same holds in any trial on the same entry: the loser is archived first. And in a narrowing, which archives the wide floor as soon as the narrow one is ready. The vacancy search simulates with this same floor (§3.13.2), so what is chosen because it would have proposed does propose.
+
+**Another instance of an entry that runs with several floors replicates the one provisioned most recently.** Two floors run together while a widening competes or while a narrowing waits for its instance (§3.13.4), and the newer one is the floor the lifecycle is moving toward: the same criterion as the most recent row. It is also the instance whose live signals measure the entry (§4.3) and whose floor the vacancy search simulates with.
 
 ## 5. The Network Monitor's trigger logic
 
