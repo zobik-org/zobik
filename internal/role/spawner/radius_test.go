@@ -5,8 +5,10 @@ import (
 	"time"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/globalconfig"
 	"zobik.org/zobik/internal/role/catalog"
 	"zobik.org/zobik/internal/role/spawner"
+	"zobik.org/zobik/internal/testnet"
 )
 
 // usage is a healthy vector with win_rate, or without it when winRate is nil.
@@ -137,5 +139,38 @@ func TestNarrowing(t *testing.T) {
 	}
 	if row, ok := c.floorRow(far, "0.5"); !ok || row.TriggerReason != spawner.TriggerCapacityEviction {
 		t.Errorf("the evicted node's row %v %+v", ok, row)
+	}
+}
+
+// A narrowing whose review comes back with the narrowed instance already
+// running archives N without bringing up another one; a widening whose floor
+// an instance of the entry already runs at or below archives N, the surplus
+// one (architecture §3.13.4).
+func TestFloorAlreadyRunning(t *testing.T) {
+	c := newComparison(t)
+	c.node("UNDER", under, 0.5, nil)
+	c.node("UNARROW", under, 0.55, vector(10, 0.2, 1, 100))
+	typ, data := c.reviewed("outer_gradient", vector(10, 0.2, 1, 100))
+	if typ != bus.TypeCompleted || data["action"] != spawner.ActionArchived || c.driver.actCount() != 0 || c.running("UNDER") {
+		t.Fatalf("narrowing: %s %v, acts %d", typ, data, c.driver.actCount())
+	}
+
+	c.node("UWIDE", under, 0.5, vector(10, 0.2, 1, 100))
+	typ, data = c.reviewOf("UNARROW", "low_usage", usage(0.9, 0.2))
+	if typ != bus.TypeCompleted || data["action"] != spawner.ActionArchived || c.driver.actCount() != 0 || c.running("UNARROW") {
+		t.Fatalf("widening: %s %v, acts %d", typ, data, c.driver.actCount())
+	}
+}
+
+// A similarity_floor_step the rounding to similarity_precision_decimals
+// cancels fails the review instead of provisioning a copy of N
+// (implementation §4.4).
+func TestFloorStepCancelled(t *testing.T) {
+	c := newComparison(t, func(v globalconfig.Values) {
+		testnet.Set(v, map[string]any{"similarity_floor_step": 0.00001})
+	})
+	c.node("UNDER", under, 0.5, nil)
+	if typ, data := c.reviewed("outer_gradient", vector(10, 0.2, 1, 100)); typ != bus.TypeFailed || c.driver.actCount() != 0 || !c.running("UNDER") {
+		t.Fatalf("%s %v, acts %d", typ, data, c.driver.actCount())
 	}
 }

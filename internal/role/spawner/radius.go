@@ -46,9 +46,15 @@ func (s *spawner) lowUsage(ctx context.Context, cat Catalog, a *claim.Assignment
 		return s.archiveReviewed(ctx, cat, a, n, triggerLowUsage, false)
 	}
 
-	floor, err := s.movedFloor(n.SimilarityFloor, -1)
+	floor, err := s.movedFloor(ctx, a, n.SimilarityFloor, -1)
 	if err != nil {
-		return outcome{}, err
+		return failed(err), nil
+	}
+	// An instance of N's entry that already runs at the widened floor or
+	// lower covers N's whole region with the same artifact, and has no trial
+	// left open: N is the surplus one.
+	if wider(fleet, n, floor) != nil {
+		return s.archiveReviewed(ctx, cat, a, n, triggerLowUsage, false)
 	}
 	if undoes, err := s.undoesNarrowing(ctx, cat, p, n.ArtifactRef, floor); err != nil {
 		return outcome{}, err
@@ -122,23 +128,67 @@ func (s *spawner) trial(ctx context.Context, cat Catalog, a *claim.Assignment, p
 // narrow resolves an outer_gradient (architecture §3.13.4): it provisions
 // another instance of N's entry with the narrowed floor, evicting if it does
 // not fit (architecture §3.13.10), and when it is ready archives N with that
-// trigger_reason. It counts toward no counter and no cap.
-func (s *spawner) narrow(ctx context.Context, cat Catalog, a *claim.Assignment, n Running) (outcome, error) {
+// trigger_reason. It counts toward no counter and no cap. An instance already
+// running at the narrowed floor is the one a review that came back brought
+// up, and N is archived without another. A marked N that is still maturing
+// passes its mark on, so the trial keeps its expiry and its cap
+// (implementation §1.2.4).
+func (s *spawner) narrow(ctx context.Context, cat Catalog, a *claim.Assignment, req reviewRequest, fleet []Running, n Running) (outcome, error) {
+	p, err := readStrategy(s.head.Load())
+	if err != nil {
+		return outcome{}, err
+	}
+	marked, expired, err := s.reviewedExpiry(ctx, cat, a, p, req, n)
+	if err != nil || expired {
+		return archivedOutcome, err
+	}
 	if only, err := s.operatorSlot(n); err != nil {
 		return outcome{}, err
 	} else if only {
 		return s.noAction(ReasonOperatorSlot), nil
 	}
-	floor, err := s.movedFloor(n.SimilarityFloor, 1)
+	floor, err := s.movedFloor(ctx, a, n.SimilarityFloor, 1)
 	if err != nil {
-		return outcome{}, err
+		return failed(err), nil
 	}
-	node, closed, err := s.moveFloor(ctx, cat, a, n, upRequest{floor: &floor, replaces: n.NodeID})
-	if node == nil {
-		return closed, err
+	id := ""
+	if m := at(fleet, n, floor); m != nil {
+		id = m.NodeID
+	} else {
+		node, closed, err := s.moveFloor(ctx, cat, a, n, upRequest{floor: &floor, replaces: n.NodeID})
+		if node == nil {
+			return closed, err
+		}
+		id = node.ID
 	}
-	log.Printf("spawner: %s on %s: narrowed to %v as %s", a.TaskID, n.NodeID, floor, node.ID)
+	if marked[n.NodeID] && p.maturing(readSignals(req.Signals), req.TopicAssignments) {
+		if err := s.mark(ctx, cat, id, n.Topic); err != nil {
+			return outcome{}, err
+		}
+	}
+	log.Printf("spawner: %s on %s: narrowed to %v as %s", a.TaskID, n.NodeID, floor, id)
 	return s.archiveReviewed(ctx, cat, a, n, triggerOuterGradient, false)
+}
+
+// at is the instance of n's entry on its topic that runs at floor, if any.
+func at(fleet []Running, n Running, floor float64) *Running {
+	for i, m := range fleet {
+		if m.ArtifactRef == n.ArtifactRef && m.Topic == n.Topic && m.NodeID != n.NodeID && m.SimilarityFloor == floor {
+			return &fleet[i]
+		}
+	}
+	return nil
+}
+
+// wider is an instance of n's entry on its topic that runs at floor or lower,
+// if any.
+func wider(fleet []Running, n Running, floor float64) *Running {
+	for i, m := range fleet {
+		if m.ArtifactRef == n.ArtifactRef && m.Topic == n.Topic && m.NodeID != n.NodeID && m.SimilarityFloor <= floor {
+			return &fleet[i]
+		}
+	}
+	return nil
 }
 
 // moveFloor brings up another instance of n's entry with r's floor. Where
@@ -167,20 +217,24 @@ func (s *spawner) moveFloor(ctx context.Context, cat Catalog, a *claim.Assignmen
 }
 
 // movedFloor is floor moved one similarity_floor_step in direction—down to
-// widen, up to narrow—and rounded to similarity_precision_decimals
-// (implementation §4.4).
-func (s *spawner) movedFloor(floor float64, direction float64) (float64, error) {
-	head := s.head.Load()
+// widen, up to narrow—and rounded to the similarity_precision_decimals the
+// review's trace pinned (implementation §4.4). A step the rounding cancels
+// is an error: the instance would be a copy of N.
+func (s *spawner) movedFloor(ctx context.Context, a *claim.Assignment, floor float64, direction float64) (float64, error) {
 	var step float64
-	var decimals int
-	if err := json.Unmarshal(head.Values["similarity_floor_step"], &step); err != nil {
+	if err := json.Unmarshal(s.head.Load().Values["similarity_floor_step"], &step); err != nil {
 		return 0, fmt.Errorf("similarity_floor_step: %w", err)
 	}
-	if err := json.Unmarshal(head.Values["similarity_precision_decimals"], &decimals); err != nil {
-		return 0, fmt.Errorf("similarity_precision_decimals: %w", err)
+	decimals, err := s.decimals(ctx, a.Announcement.ConfigVersion)
+	if err != nil {
+		return 0, err
 	}
 	scale := math.Pow10(decimals)
-	return math.Round((floor+direction*step)*scale) / scale, nil
+	moved := math.Round((floor+direction*step)*scale) / scale
+	if moved == floor {
+		return 0, fmt.Errorf("similarity_floor_step %v does not move the floor %v at %d decimals", step, floor, decimals)
+	}
+	return moved, nil
 }
 
 // undoesNarrowing reports whether floor is equal to or lower than that of a

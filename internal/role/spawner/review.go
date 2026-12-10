@@ -123,7 +123,7 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 	case triggerLowUsage:
 		return s.lowUsage(ctx, cat, a, req, fleet, fleet[i])
 	case triggerOuterGradient:
-		return s.narrow(ctx, cat, a, fleet[i])
+		return s.narrow(ctx, cat, a, req, fleet, fleet[i])
 	}
 	return s.compare(ctx, cat, a, req, fleet, fleet[i])
 }
@@ -270,7 +270,7 @@ func (s *spawner) readAll(ctx context.Context, a *claim.Assignment, nodes []Runn
 	asked.Wait()
 	for i, m := range nodes {
 		if live[i] == nil {
-			return nil, &abstention{"the signals of the neighbor " + m.NodeID + " could not be read"}
+			return nil, &abstention{"the signals of " + m.NodeID + " could not be read"}
 		}
 	}
 	return live, nil

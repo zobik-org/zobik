@@ -256,9 +256,9 @@ func running(fleet []Running, digest string) []Running {
 }
 
 // floor is the similarity_floor a new instance of digest competes with: that
-// of the instance provisioned most recently among those running, or that of the most recent row of the floor
-// history in the current vector space; nil without either, which is
-// task_similarity_floor (architecture §3.13.3, implementation §4.6).
+// of the instance provisioned most recently among those running, or that of
+// the most recent row of the floor history in the current vector space; nil
+// without either, which is task_similarity_floor (architecture §3.13.3, implementation §4.6).
 func (s *spawner) floor(ctx context.Context, cat Catalog, digest string) (*float64, error) {
 	p, err := s.provisioning(ctx, cat, digest)
 	return p.floor, err
