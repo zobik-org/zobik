@@ -313,11 +313,8 @@ func (s *spawner) provisionCandidate(ctx context.Context, cat Catalog, a *claim.
 		if err != nil {
 			return outcome{}, err
 		}
-		// Without its mark the candidate would escape the expiry and the cap
-		// (implementation §1.2.4), so it does not stay up unmarked.
-		if err := cat.PutRecord(ctx, s.o.Network, candidatePrefix+node.ID, candidateMark{Topic: n.Topic}, catalog.Write{}); err != nil {
-			s.takeDown(ctx, node.ID)
-			return outcome{}, fmt.Errorf("marking the candidate %s: %w", node.ID, err)
+		if err := s.mark(ctx, cat, node.ID, n.Topic); err != nil {
+			return outcome{}, err
 		}
 		if replacement {
 			err = s.countCandidate(ctx, cat, n.Topic)
@@ -334,6 +331,17 @@ func (s *spawner) provisionCandidate(ctx context.Context, cat Catalog, a *claim.
 		return nothing(ReasonCapacityExhausted)
 	}
 	return nothing(ReasonNoCandidate)
+}
+
+// mark writes a candidate's mark. Without it the candidate would escape the
+// expiry and the cap (implementation §1.2.4), so one that cannot be marked
+// does not stay up.
+func (s *spawner) mark(ctx context.Context, cat Catalog, nodeID, topic string) error {
+	if err := cat.PutRecord(ctx, s.o.Network, candidatePrefix+nodeID, candidateMark{Topic: topic}, catalog.Write{}); err != nil {
+		s.takeDown(ctx, nodeID)
+		return fmt.Errorf("marking the candidate %s: %w", nodeID, err)
+	}
+	return nil
 }
 
 // countCandidate counts a replacement candidate toward

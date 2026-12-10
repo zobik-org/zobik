@@ -107,17 +107,26 @@ func TestRemove(t *testing.T) {
 	}
 }
 
-// A replica competes with the floor of the instance it replicates
-// (architecture §3.13.3).
+// A replica competes with the floor of the instance it replicates, and with
+// several floors running, with that of the one provisioned most recently
+// (architecture §3.13.3, implementation §4.6).
 func TestReplicaFloor(t *testing.T) {
 	f := newFixture(t, time.Hour, false)
 	f.provisioned()
 	f.driver.mu.Lock()
 	f.driver.fleet[0].SimilarityFloor = 0.7
+	f.driver.fleet[0].Provisioned = time.Now().Add(-time.Hour)
 	f.driver.mu.Unlock()
 	f.provisioned()
 	if fl := f.driver.acts[1].Floor; fl == nil || *fl != 0.7 {
 		t.Errorf("the replica's floor: %v", fl)
+	}
+	f.driver.mu.Lock()
+	f.driver.fleet[1].SimilarityFloor = 0.65
+	f.driver.mu.Unlock()
+	f.provisioned()
+	if fl := f.driver.acts[2].Floor; fl == nil || *fl != 0.65 {
+		t.Errorf("with two floors running: %v", fl)
 	}
 }
 

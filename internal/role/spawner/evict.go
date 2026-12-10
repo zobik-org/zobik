@@ -41,8 +41,10 @@ type storagePressure struct {
 // capacity: the free node of its partition with the oldest assignment first
 // (architecture §3.13.10). Without enough free nodes it evicts none and
 // refuses with capacity_exhausted. request is the task the Spawner holds:
-// the operator's request or the vacant task.
-func (s *spawner) makeRoom(ctx context.Context, cat Catalog, request *claim.Assignment, p Provisioning) error {
+// the operator's request, the vacant task or the review. spare is the node
+// the new one replaces, which is not evicted: it is archived once the new one
+// is ready.
+func (s *spawner) makeRoom(ctx context.Context, cat Catalog, request *claim.Assignment, p Provisioning, spare string) error {
 	short, err := s.o.Driver.Shortfall(ctx, p)
 	if err != nil || short == 0 {
 		return err
@@ -51,7 +53,7 @@ func (s *spawner) makeRoom(ctx context.Context, cat Catalog, request *claim.Assi
 	if err != nil {
 		return err
 	}
-	victims := s.victims(fleet, short, time.Now())
+	victims := s.victims(slices.DeleteFunc(fleet, func(n Running) bool { return n.NodeID == spare }), short, time.Now())
 	if victims == nil {
 		return Refuse(CodeCapacityExhausted, "the fleet lacks %d MB and no free node frees them", short)
 	}

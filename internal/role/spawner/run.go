@@ -456,6 +456,12 @@ type upRequest struct {
 	// noEvict refuses with capacity_exhausted instead of evicting: a
 	// lifecycle candidate evicts no one (architecture §3.13.10).
 	noEvict bool
+	// floor is the similarity_floor of another instance with its floor moved
+	// (architecture §3.13.4); nil takes it from the entry (implementation
+	// §4.6).
+	floor *float64
+	// replaces is the node the new one replaces, which an eviction spares.
+	replaces string
 }
 
 // bringUp provisions a node of the entry, after the validation of whoever
@@ -470,9 +476,12 @@ func (s *spawner) bringUp(ctx context.Context, cat Catalog, r upRequest) (*Node,
 	if _, _, err := cat.Record(ctx, s.o.Network, "memory:"+entry.ArtifactRef, &memory); err != nil {
 		return nil, err
 	}
-	floor, err := s.floor(ctx, cat, entry.ArtifactRef)
-	if err != nil {
-		return nil, err
+	floor := r.floor
+	if floor == nil {
+		var err error
+		if floor, err = s.floor(ctx, cat, entry.ArtifactRef); err != nil {
+			return nil, err
+		}
 	}
 
 	// The presence mark goes before the deletion mark is read, and before the
@@ -500,7 +509,7 @@ func (s *spawner) bringUp(ctx context.Context, cat Catalog, r upRequest) (*Node,
 		} else if short > 0 {
 			return nil, Refuse(CodeCapacityExhausted, "the fleet lacks %d MB, and a candidate evicts no one", short)
 		}
-	} else if err := s.makeRoom(ctx, cat, r.request, p); err != nil {
+	} else if err := s.makeRoom(ctx, cat, r.request, p, r.replaces); err != nil {
 		return nil, err
 	}
 	node, err := s.provisionRetrying(ctx, p)

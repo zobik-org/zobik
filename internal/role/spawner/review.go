@@ -41,6 +41,9 @@ const (
 	ReasonExplorationCap    = "exploration_cap"
 	ReasonOperatorSlot      = "operator_slot"
 	ReasonCapacityExhausted = "capacity_exhausted"
+	// The widened floor is no higher than one a current narrowing gave up
+	// (architecture §3.13.4).
+	ReasonUndoesNarrowing = "undoes_narrowing"
 )
 
 // The trigger_reason values the comparison resolves: low_score under
@@ -52,6 +55,10 @@ const (
 	triggerHighCost    = "high_cost"
 	triggerHighLatency = "high_latency"
 	triggerRoutine     = "routine"
+	// The usage and radius triggers move the node's floor (architecture
+	// §3.13.4).
+	triggerLowUsage      = "low_usage"
+	triggerOuterGradient = "outer_gradient"
 )
 
 // reviewRequest is what the Spawner reads of a node_review.
@@ -64,9 +71,10 @@ type reviewRequest struct {
 }
 
 // review resolves a node_review along the path of architecture §3.13.4: the
-// filters over identifiers, the direct outcomes and the comparison. A trigger_reason whose
-// rule this Spawner does not build yet fails the review, which the Network
-// Monitor snoozes as snoozed (implementation §5.9).
+// filters over identifiers, the direct outcomes, the usage and radius
+// triggers and the comparison. A trigger_reason whose rule this Spawner does
+// not build yet fails the review, which the Network Monitor snoozes as
+// snoozed (implementation §5.9).
 func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, error) {
 	ann := a.Announcement
 	if err := ann.ValidateTopic(); err != nil {
@@ -97,7 +105,8 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 	}
 
 	switch req.TriggerReason {
-	case triggerNoDemand, triggerNoticeProvenance, triggerLowScore, triggerHighCost, triggerHighLatency, triggerRoutine:
+	case triggerNoDemand, triggerNoticeProvenance, triggerLowUsage, triggerOuterGradient,
+		triggerLowScore, triggerHighCost, triggerHighLatency, triggerRoutine:
 	default:
 		return failed(fmt.Errorf("the Spawner does not resolve %s yet", req.TriggerReason)), nil
 	}
@@ -108,8 +117,13 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 	if err != nil {
 		return outcome{}, err
 	}
-	if req.TriggerReason == triggerNoDemand || req.TriggerReason == triggerNoticeProvenance {
+	switch req.TriggerReason {
+	case triggerNoDemand, triggerNoticeProvenance:
 		return s.archiveReviewed(ctx, cat, a, fleet[i], req.TriggerReason, false)
+	case triggerLowUsage:
+		return s.lowUsage(ctx, cat, a, req, fleet, fleet[i])
+	case triggerOuterGradient:
+		return s.narrow(ctx, cat, a, req, fleet, fleet[i])
 	}
 	return s.compare(ctx, cat, a, req, fleet, fleet[i])
 }
@@ -148,44 +162,20 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	}
 	disqualification := req.TriggerReason == triggerLowScore
 	nv := readSignals(req.Signals)
-	marked, err := s.marks(ctx, cat)
-	if err != nil {
-		return outcome{}, err
-	}
-	if marked[n.NodeID] {
-		maturing, err := s.expiry(ctx, cat, a, p, n, &reading{Signals: req.Signals, TopicAssignments: req.TopicAssignments})
-		if err != nil {
-			return outcome{}, err
-		}
-		if !maturing && nv.NObservations < p.minObservations {
-			return outcome{Type: bus.TypeCompleted, Data: map[string]any{"action": ActionArchived}}, nil
-		}
+	marked, expired, err := s.reviewedExpiry(ctx, cat, a, p, req, n)
+	if err != nil || expired {
+		return archivedOutcome, err
 	}
 	if !disqualification && !p.evaluable(nv) {
 		return s.backedOff(ctx, cat, a.TaskID, n.Topic, ReasonNotEvaluable)
 	}
 	neighbors, err := s.neighborhood(ctx, cat, n, fleet)
-	var abstain *abstention
-	if errors.As(err, &abstain) {
-		return failed(err), nil
-	}
 	if err != nil {
-		return outcome{}, err
+		return abstained(err)
 	}
-
-	// The live signals of every neighbor, asked together (implementation
-	// §4.3). Not being able to look at one is not knowing that it does not
-	// cover the niche, so the review abstains (architecture §3.13.4).
-	live := make([]*reading, len(neighbors))
-	var asked sync.WaitGroup
-	for i, m := range neighbors {
-		asked.Go(func() { live[i] = s.pointQuery(ctx, a, m) })
-	}
-	asked.Wait()
-	for i, m := range neighbors {
-		if live[i] == nil {
-			return failed(fmt.Errorf("abstaining: the signals of the neighbor %s could not be read", m.NodeID)), nil
-		}
+	live, err := s.readAll(ctx, a, neighbors)
+	if err != nil {
+		return abstained(err)
 	}
 	// A pair with either of the two not evaluable is not compared, and it
 	// keeps a trial open while either is maturing (architecture §3.13.4,
@@ -235,11 +225,56 @@ func (s *spawner) compare(ctx context.Context, cat Catalog, a *claim.Assignment,
 	return s.provisionCandidate(ctx, cat, a, p, n, nv, disqualification)
 }
 
+// archivedOutcome is the close of a review that archived N.
+var archivedOutcome = outcome{Type: bus.TypeCompleted, Data: map[string]any{"action": ActionArchived}}
+
+// reviewedExpiry applies the maturation expiry to N when it is a marked
+// candidate, with the signals the review carries (implementation §1.2.4),
+// and returns the partition's marks and whether N was archived.
+func (s *spawner) reviewedExpiry(ctx context.Context, cat Catalog, a *claim.Assignment, p strategy, req reviewRequest, n Running) (map[string]bool, bool, error) {
+	marked, err := s.marks(ctx, cat)
+	if err != nil || !marked[n.NodeID] {
+		return marked, false, err
+	}
+	maturing, err := s.expiry(ctx, cat, a, p, n, &reading{Signals: req.Signals, TopicAssignments: req.TopicAssignments})
+	if err != nil {
+		return nil, false, err
+	}
+	return marked, !maturing && readSignals(req.Signals).NObservations < p.minObservations, nil
+}
+
 // abstention is a neighborhood the Spawner could not read (architecture
 // §3.13.3).
 type abstention struct{ reason string }
 
 func (e *abstention) Error() string { return "abstaining: " + e.reason }
+
+// abstained fails the review over an abstention, and returns any other error.
+func abstained(err error) (outcome, error) {
+	var abstain *abstention
+	if errors.As(err, &abstain) {
+		return failed(err), nil
+	}
+	return outcome{}, err
+}
+
+// readAll asks for the live signals of every node together (implementation
+// §4.3). Not being able to look at one is not knowing that it does not cover
+// the niche, so it returns an abstention (architecture §3.13.4).
+func (s *spawner) readAll(ctx context.Context, a *claim.Assignment, nodes []Running) ([]*reading, error) {
+	live := make([]*reading, len(nodes))
+	var asked sync.WaitGroup
+	for i, m := range nodes {
+		asked.Go(func() { live[i] = s.pointQuery(ctx, a, m) })
+	}
+	asked.Wait()
+	for i, m := range nodes {
+		if live[i] == nil {
+			return nil, &abstention{"the signals of " + m.NodeID + " could not be read"}
+		}
+	}
+	return live, nil
+}
 
 // neighborhood is the running nodes of the entries of n's topic whose vector
 // is within agent_similarity_floor of n's entry, without n's entry
