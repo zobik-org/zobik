@@ -365,7 +365,7 @@ const signalNames = [
   "duration_p50", "duration_p90", "duration_dispersion", "tokens_in_p50", "tokens_out_p50",
   "requester_queries_per_task", "egress_gates_per_task",
   "reopen_rate_inner", "reopen_rate_outer", "cost_own_p50_inner", "cost_own_p50_outer", "duration_p50_inner", "duration_p50_outer",
-  "usage_share", "idle_share", "win_rate", "notice_provenance",
+  "usage_share", "idle_share", "win_rate", "notice_provenance", "memory_kills",
 ];
 
 const ratios = new Set(["reopen_rate", "reopen_rate_inner", "reopen_rate_outer", "usage_share", "idle_share", "win_rate"]);
@@ -398,6 +398,9 @@ function signalsView(signals, state) {
   if (signals.notice_provenance > 0) {
     out.push(el("div", { class: "failure" }, `It emitted ${signals.notice_provenance} notice(s), which no emergent node may emit.`));
   }
+  if (signals.memory_kills > 0) {
+    out.push(el("div", { class: "failure" }, `Its Logic Container died ${signals.memory_kills} time(s) for exceeding its memory reservation.`));
+  }
   out.push(el("details", { open: state?.open, ontoggle: (e) => { if (state) state.open = e.target.open; } }, el("summary", {}, "All signals"),
     el("dl", { class: "facts" }, ...signalNames.flatMap((k) => [el("dt", {}, k), el("dd", {}, signalValue(k, signals))]))));
   return el("div", {}, ...out);
@@ -426,6 +429,7 @@ function renderLibrary() {
     const marks = [];
     if (e.veto_mark) marks.push("vetoed");
     if (e.deletion_mark) marks.push("image deleted");
+    if (e.memory_growth) marks.push("needs more memory");
     const seeded = e.acquisition?.provenance === "seeded";
     const facts = [
       ["Artifact", e.artifact_ref],
@@ -437,6 +441,7 @@ function renderLibrary() {
       ["Present in", e.present_in.join(", ") || "—"],
       ["Obtained", e.acquisition ? `${e.acquisition.provenance}, cost ${e.acquisition.cost}` : "—"],
     ];
+    if (e.memory_growth) facts.push(["Memory asked for", `${e.memory_growth.memory_required} MB, since ${new Date(e.memory_growth.since).toLocaleString()}`]);
     return el("li", { class: "card" },
       el("div", { class: "card-head" }, el("strong", {}, e.topic), el("span", { class: "pill" }, e.state),
         ...marks.map((m) => el("span", { class: "pill warn" }, m))),
@@ -565,6 +570,12 @@ function renderStatus() {
       `${c.vector_space.pending.length} entries could not be regenerated under ${c.vector_space.model_id}, since ${since(c.vector_space.since)}. `,
       "Wait for the embedding model to answer again, or go back to the previous model. ",
       el("button", { class: "link", onclick: () => showView("config") }, "Open the configuration")));
+  }
+  for (const e of (lib?.entries || []).filter((e) => e.memory_growth)) {
+    items.push(el("li", {},
+      el("strong", {}, `${e.topic} needs more memory than the network gives it on its own. `),
+      `Its node died for exceeding its reservation, and the next one needs ${e.memory_growth.memory_required} MB, above the share of the fleet the network raises without asking, since ${since(e.memory_growth.since)}. `,
+      "Meanwhile the node keeps running with its current reservation and loses the tasks that need more. Removing it leaves the topic vacant."));
   }
   for (const a of c?.audiences || []) {
     items.push(el("li", {},

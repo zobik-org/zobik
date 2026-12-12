@@ -1314,6 +1314,7 @@ Each part of the assertion of §3.12.3 is a part of the condition:
 
 * **Only the Logic Container's.** The Integration Sidecar has a fixed reservation from the platform; an `oom` of its own is a defect of the binary and not something a larger reservation from the blueprint corrects.
 * **Without `min_observations`**, like `notice_provenance`: what is asserted is a fact, and a single death is enough to know the reservation does not suffice.
+* **A death the Network Monitor does not see is lost**: one that happens while the stream is broken or the role is down, as a gap hides an occurrence (architecture §3.12.1). The node dies again on the next task that needs the same memory, and that death fires.
 * **It almost never repeats on the same node.** The Spawner replaces N with another instance with a larger reservation (§3.13.10), and the next death, if there is one, is of another `node_id`. The exception is N waiting for the operator's answer, whose reviews the Spawner closes without action (§3.13.10).
 
 ### 5.9. Eligibility: the snooze and the open review

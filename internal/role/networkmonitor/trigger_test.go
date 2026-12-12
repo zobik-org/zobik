@@ -116,6 +116,25 @@ func TestConditions(t *testing.T) {
 			a.Notices = []time.Time{t0}
 			return a
 		}, ReasonNoticeProvenance},
+		{"a death by memory, below min_observations", func() *Aggregate { a := healthy(1); a.MemoryKills = []time.Time{t0}; return a }, ReasonMemoryExhausted},
+		{"a death by memory older than evidence_staleness", func() *Aggregate {
+			a := healthy(1)
+			a.MemoryKills = []time.Time{now.Add(-triggerParams.EvidenceStaleness - time.Minute)}
+			return a
+		}, ""},
+		{"a death by memory on a node that violates the constraint", func() *Aggregate {
+			a := healthy(3)
+			a.classify(obs(3, 0.9, 1, true, false))
+			a.MemoryKills = []time.Time{t0}
+			return a
+		}, ReasonMemoryExhausted},
+		{"a death by memory on a node free while others win", func() *Aggregate {
+			a := healthy(1)
+			a.Usage = []Assignment{{Outcome: outcomeIdle}, {Outcome: outcomeIdle}, {Outcome: outcomeIdle}, {Outcome: outcomeIdle}, {Outcome: outcomeIdle}}
+			a.SinceRoster = 4
+			a.MemoryKills = []time.Time{t0}
+			return a
+		}, ReasonLowUsage},
 		{"no demand on a node that violates the constraint", func() *Aggregate {
 			a := healthy(3)
 			a.classify(obs(3, 0.9, 1, true, false))

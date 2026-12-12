@@ -3,7 +3,7 @@
   "$id": "https://zobik.org/schemas/signals.vector.schema.json",
   "description": "The signal vector of a node (architecture §3.12.2, implementation §10.1): what the point form of node_query closes with and node_review announces with, in data.signals, and what a floor-history row stores as its snapshot (architecture §3.12.3, §3.13.3). The validator applies it to data.signals in those payloads; its name has a dot, which no topic has, so no topic resolves to it. A signal without enough evidence is omitted, and the reader takes it as not evaluable.",
   "type": "object",
-  "required": ["n_observations", "notice_provenance"],
+  "required": ["n_observations", "notice_provenance", "memory_kills"],
   "properties": {
     "n_observations": {"description": "The closes in the quality window (architecture §3.12.1).", "type": "integer", "minimum": 0},
     "reopen_rate": {"description": "Fraction of the window's tasks that did not close clean (architecture §3.12.2).", "type": "number", "minimum": 0, "maximum": 1},
@@ -34,6 +34,7 @@
     "usage_share": {"description": "Of the last usage_window assignments on the node's topic, the fraction it won (architecture §3.12.2).", "type": "number", "minimum": 0, "maximum": 1},
     "idle_share": {"description": "Of the same assignments, the fraction granted to another node while this one was free (architecture §3.12.2).", "type": "number", "minimum": 0, "maximum": 1},
     "win_rate": {"description": "Assignments won over proposals emitted (architecture §3.12.2).", "type": "number", "minimum": 0, "maximum": 1},
-    "notice_provenance": {"description": "The notices the node emitted within evidence_staleness (architecture §3.12.2).", "type": "integer", "minimum": 0}
+    "notice_provenance": {"description": "The notices the node emitted within evidence_staleness (architecture §3.12.2).", "type": "integer", "minimum": 0},
+    "memory_kills": {"description": "The deaths of the node's Logic Container for exceeding its memory reservation within evidence_staleness (architecture §3.12.2).", "type": "integer", "minimum": 0}
   }
 }

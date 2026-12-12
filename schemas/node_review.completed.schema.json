@@ -16,9 +16,9 @@
       "minimum": 1
     },
     "reason": {
-      "description": "Why a no_action close had nothing to do, when the cause is not the plain outcome: not_provisioned, the node is not one the Spawner provisioned; hitl_channel, the node serves a hitl_contact_* topic; not_evaluable, a tie-break trigger on a node with too little evidence to compare it; no_candidate, no archived entry of the Local Catalog would beat the node, or none could be brought up; exploration_cap, the partition already has max_concurrent_exploration candidates; operator_slot, the node has a slot only the operator associates; capacity_exhausted, the candidate does not fit in the fleet and a candidate evicts no one, or the narrowed instance does not fit even evicting; undoes_narrowing, the widened floor is no higher than one a current narrowing gave up (architecture §3.13.4, §3.13.10).",
+      "description": "Why a no_action close had nothing to do, when the cause is not the plain outcome: not_provisioned, the node is not one the Spawner provisioned; hitl_channel, the node serves a hitl_contact_* topic; not_evaluable, a tie-break trigger on a node with too little evidence to compare it; no_candidate, no archived entry of the Local Catalog would beat the node, or none could be brought up; exploration_cap, the partition already has max_concurrent_exploration candidates; operator_slot, the node has a slot only the operator associates; capacity_exhausted, the candidate does not fit in the fleet and a candidate evicts no one, or the narrowed instance or the one with the raised reservation does not fit even evicting; undoes_narrowing, the widened floor is no higher than one a current narrowing gave up; memory_growth, the reservation a death asks for waits for the operator in the entry's reservation-raise key (architecture §3.13.4, §3.13.10).",
       "type": "string",
-      "enum": ["not_provisioned", "hitl_channel", "not_evaluable", "no_candidate", "exploration_cap", "operator_slot", "capacity_exhausted", "undoes_narrowing"]
+      "enum": ["not_provisioned", "hitl_channel", "not_evaluable", "no_candidate", "exploration_cap", "operator_slot", "capacity_exhausted", "undoes_narrowing", "memory_growth"]
     }
   }
 }

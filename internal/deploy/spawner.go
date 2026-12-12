@@ -201,6 +201,12 @@ func (d *Driver) Shortfall(ctx context.Context, p spawner.Provisioning) (int64, 
 	return shortfall(ctx, d.Engine, d.Network, d.FleetCapacityMB, memoryMB)
 }
 
+// Capacity is fleet_capacity and the Integration Sidecar's reservation, in MB
+// (implementation §1.2.4).
+func (d *Driver) Capacity() (fleetMB, sidecarMB int64) {
+	return d.FleetCapacityMB, sidecarMemory >> 20
+}
+
 // Document generates the embedding of a stored text under the network's
 // embedding_model, encoded as the records carry it (architecture §3.7.3).
 func (d *Driver) Document(ctx context.Context, text string) (modelID, vector string, err error) {

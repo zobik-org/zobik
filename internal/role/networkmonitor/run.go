@@ -27,10 +27,11 @@ type Options struct {
 	// Fleet reads the Active Node Registry through docker_reader
 	// (implementation §1.2.14).
 	Fleet func(ctx context.Context) ([]Node, error)
-	// Watch calls changed on each change to the Active Node Registry, from the
-	// engine's /events through docker_reader; it returns when ctx ends or the
-	// stream breaks (implementation §1.2.8).
-	Watch func(ctx context.Context, changed func()) error
+	// Watch calls changed on each change to the Active Node Registry and
+	// killed on each oom of a node's Logic Container, with the engine's time,
+	// from the engine's /events through docker_reader; it returns when ctx
+	// ends or the stream breaks (implementation §1.2.8, §5.8).
+	Watch func(ctx context.Context, changed func(), killed func(nodeID string, at time.Time)) error
 	// ContextAddr is the Context Store's address, where it writes the census.
 	ContextAddr string
 }
@@ -430,13 +431,18 @@ func (m *monitor) classifyClean(ctx context.Context) error {
 	return nil
 }
 
-// watch follows the changes to the Active Node Registry. A stream that breaks
-// is opened again, and the roster read again in case it missed one.
+// watch follows the changes to the Active Node Registry and the deaths by
+// memory. A stream that breaks is opened again, and the roster read again in
+// case it missed one; a death it missed is lost (implementation §5.8).
 func (m *monitor) watch(ctx context.Context) {
 	for ctx.Err() == nil {
 		err := m.o.Watch(ctx, func() {
 			if err := m.syncRoster(ctx, false); err != nil {
 				log.Printf("network_monitor: roster: %v", err)
+			}
+		}, func(nodeID string, at time.Time) {
+			if err := m.killed(ctx, nodeID, at); err != nil {
+				log.Printf("network_monitor: the death of %s: %v", nodeID, err)
 			}
 		})
 		if ctx.Err() != nil {
@@ -452,6 +458,26 @@ func (m *monitor) watch(ctx context.Context) {
 			log.Printf("network_monitor: roster: %v", err)
 		}
 	}
+}
+
+// killed records a death of the node's Logic Container for exceeding its
+// reservation, the occurrence memory_exhausted fires on (implementation
+// §5.8). A node outside the roster has no key to record it in.
+func (m *monitor) killed(ctx context.Context, nodeID string, at time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	a, ok := m.st.nodes[nodeID]
+	if !ok {
+		return nil
+	}
+	c := a.clone()
+	c.MemoryKills = append(c.MemoryKills, at.UTC())
+	c.trimOccurrences(time.Now(), m.params)
+	if err := m.put(ctx, keyNode+nodeID, c); err != nil {
+		return err
+	}
+	m.st.nodes[nodeID] = c
+	return nil
 }
 
 // syncRoster brings the keys to the Active Node Registry: a node that enters

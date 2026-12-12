@@ -31,6 +31,8 @@ func TestV0(t *testing.T) {
 		"cost_unit":                       `"USD"`,
 		"task_similarity_floor":           `0.6`,
 		"default_memory_required":         `256`,
+		"memory_growth_factor":            `2`,
+		"memory_auto_share":               `0.25`,
 		"catalog_presence_ttl":            `300000`,
 		"embedding_regeneration_backoff":  `{"attempts":6,"initial":5000}`,
 		"vacancy_rounds_threshold":        `3`,

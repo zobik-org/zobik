@@ -52,6 +52,16 @@
           "artifact_size": {"description": "Bytes the artifact takes in the image registry beyond the base image (architecture §3.13.3).", "type": "integer", "minimum": 0},
           "deletion_mark": {"description": "Its image is deleted or being deleted (architecture §3.13.8).", "type": "boolean"},
           "veto_mark": {"description": "The answering network vetoed the artifact (architecture §3.13.8).", "type": "boolean"},
+          "memory_growth": {
+            "description": "The answering network's reservation-raise key, absent if the Catalog does not hold it: the reservation of the Logic Container a death asked for, in MB, above memory_auto_share of the capacity, since when, and the memory_growth query that holds it, absent while nobody asks it (architecture §3.13.10, §3.15.7).",
+            "type": "object",
+            "required": ["memory_required", "since"],
+            "properties": {
+              "memory_required": {"type": "integer", "minimum": 0},
+              "since": {"type": "string", "format": "date-time"},
+              "task_id": {"type": "string"}
+            }
+          },
           "present_in": {
             "description": "The networks of the tenant with a current presence mark on it (architecture §3.13.3).",
             "type": "array",

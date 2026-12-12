@@ -48,6 +48,9 @@ type Aggregate struct {
 	Proposals map[string]time.Time `json:"proposals,omitempty"`
 	// Notices are the notices it emitted (architecture §3.12.2).
 	Notices []time.Time `json:"notices,omitempty"`
+	// MemoryKills are the deaths of its Logic Container for exceeding its
+	// reservation, at the engine's time (architecture §3.12.2).
+	MemoryKills []time.Time `json:"memory_kills,omitempty"`
 	// DemandFrom is the instant no_demand's period counts from: the last
 	// assignment on its topic, its entry into the roster or the end of an
 	// observation gap (architecture §3.12.1).
@@ -209,6 +212,7 @@ type Vector struct {
 	IdleShare                *float64 `json:"idle_share,omitempty"`
 	WinRate                  *float64 `json:"win_rate,omitempty"`
 	NoticeProvenance         int      `json:"notice_provenance"`
+	MemoryKills              int      `json:"memory_kills"`
 }
 
 // window is the last quality_window classified closes within
@@ -287,6 +291,11 @@ func (a *Aggregate) Vector(p Params, now time.Time) Vector {
 	for _, t := range a.Notices {
 		if !t.Before(from) {
 			v.NoticeProvenance++
+		}
+	}
+	for _, t := range a.MemoryKills {
+		if !t.Before(from) {
+			v.MemoryKills++
 		}
 	}
 	return v

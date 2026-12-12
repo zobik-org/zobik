@@ -122,7 +122,7 @@ func (m *fakeMonitor) start(n *testnet.Net) {
 // the own cost per task and per resolution, and the median duration.
 func vector(n int, margin, cost, duration float64) map[string]any {
 	return map[string]any{
-		"n_observations": n, "notice_provenance": 0, "margin": margin,
+		"n_observations": n, "notice_provenance": 0, "memory_kills": 0, "margin": margin,
 		"cost_own_p50": cost, "cost_subtree_p50": 0, "cost_per_resolution_own": cost, "cost_per_resolution_subtree": 0,
 		"duration_p50": duration,
 	}
@@ -131,7 +131,7 @@ func vector(n int, margin, cost, duration float64) map[string]any {
 // immatureVector has fewer than min_observations: no signal of the quality
 // and cost axes is defined.
 func immatureVector(n int) map[string]any {
-	return map[string]any{"n_observations": n, "notice_provenance": 0}
+	return map[string]any{"n_observations": n, "notice_provenance": 0, "memory_kills": 0}
 }
 
 // The entries of the comparison tests, on the topic pick: under is the node
