@@ -152,7 +152,8 @@ func TestNoDemand(t *testing.T) {
 
 // The filters over identifiers close no_action, snoozed for no_action_snooze:
 // a node this Spawner did not provision and a hitl_contact_* channel. A
-// target_topic other than the node's is rejected (architecture §3.13.4).
+// target_topic other than the node's and a trigger_reason outside the schema
+// are rejected (architecture §3.12.3, §3.13.4).
 func TestReviewFilters(t *testing.T) {
 	f := newVacancy(t)
 	node := f.provisioned()
@@ -173,6 +174,8 @@ func TestReviewFilters(t *testing.T) {
 		{"channel", node, "hitl_contact_operator", "low_score", bus.TypeCompleted,
 			map[string]any{"action": "no_action", "reason": "hitl_channel", "snooze_until": snooze}},
 		{"another topic", node, "lookup", "no_demand", bus.TypeFailed,
+			map[string]any{"failure_code": "request_invalid"}},
+		{"unknown trigger", node, "echo", "split", bus.TypeFailed,
 			map[string]any{"failure_code": "request_invalid"}},
 	} {
 		typ, data := f.await(closes, f.review(c.node, c.topic, c.reason), 30*time.Second)

@@ -146,3 +146,19 @@ func TestMemoryExceededSibling(t *testing.T) {
 		t.Errorf("N's row %v %+v, the reservation %d", ok, row, c.reservation())
 	}
 }
+
+// A death whose reservation does not fit in the capacity removes N without
+// asking, even with the reservation-raise key stamped (architecture §3.13.10).
+func TestMemoryExceededWhileAsking(t *testing.T) {
+	c := newComparison(t)
+	c.cat.PutRecord(c.Ctx, network, "memory_growth:"+under, map[string]any{"memory_required": 512, "since": time.Now()}, catalog.Write{})
+	c.node("UNDER", under, 0.5, nil)
+	c.capacity(500)
+	typ, data := c.reviewed("memory_exhausted", vector(10, 0.2, 1, 100))
+	if typ != bus.TypeCompleted || data["action"] != spawner.ActionArchived || c.running("UNDER") {
+		t.Fatalf("%s %v", typ, data)
+	}
+	if row, ok := c.floorRow(under, "0.5"); !ok || row.TriggerReason != "memory_exceeded" {
+		t.Errorf("N's row %v %+v", ok, row)
+	}
+}

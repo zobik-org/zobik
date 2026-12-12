@@ -77,9 +77,8 @@ type reviewRequest struct {
 
 // review resolves a node_review along the path of architecture §3.13.4: the
 // filters over identifiers, the direct outcomes, the reservation raise, the
-// usage and radius triggers and the comparison. A trigger_reason whose rule this Spawner does
-// not build yet fails the review, which the Network Monitor snoozes as
-// snoozed (implementation §5.9).
+// usage and radius triggers and the comparison. The schema of node_review
+// admits only the trigger_reason values it resolves.
 func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, error) {
 	ann := a.Announcement
 	if err := ann.ValidateTopic(); err != nil {
@@ -109,12 +108,6 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 		return failed(Refuse(CodeRequestInvalid, "the node's topic is %s, not %s", fleet[i].Topic, req.TargetTopic)), nil
 	}
 
-	switch req.TriggerReason {
-	case triggerNoDemand, triggerNoticeProvenance, triggerLowUsage, triggerOuterGradient, triggerMemoryExhausted,
-		triggerLowScore, triggerHighCost, triggerHighLatency, triggerRoutine:
-	default:
-		return failed(fmt.Errorf("the Spawner does not resolve %s yet", req.TriggerReason)), nil
-	}
 	cat, err := s.o.Catalog(ctx)
 	if errors.Is(err, ErrNoCatalog) {
 		return failed(err), nil
