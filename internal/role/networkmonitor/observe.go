@@ -157,7 +157,7 @@ func (s *state) observe(family string, seq uint64, stored time.Time, e *bus.Even
 		// (architecture §3.12.2).
 		if a := d.touch(e.Source); a != nil {
 			a.Notices = append(a.Notices, stored)
-			a.trimNotices(stored, p)
+			a.trimOccurrences(stored, p)
 		}
 	}
 	return d
@@ -338,9 +338,10 @@ func (a *Aggregate) trimObservations(now time.Time, p Params) {
 	}
 }
 
-func (a *Aggregate) trimNotices(now time.Time, p Params) {
+func (a *Aggregate) trimOccurrences(now time.Time, p Params) {
 	from := now.Add(-p.EvidenceStaleness)
 	a.Notices = slices.DeleteFunc(a.Notices, func(t time.Time) bool { return t.Before(from) })
+	a.MemoryKills = slices.DeleteFunc(a.MemoryKills, func(t time.Time) bool { return t.Before(from) })
 }
 
 // dropBefore applies an observation gap that ends at end: what came before it

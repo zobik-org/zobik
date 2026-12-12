@@ -18,6 +18,23 @@
       "query_class": "current",
       "storage": "versioned"
     },
+    "memory_growth_factor": {
+      "description": "By how much the Spawner multiplies the reservation of a node whose Logic Container died for exceeding it (architecture §2.3, §3.13.10).",
+      "type": "number",
+      "exclusiveMinimum": 1,
+      "default": 2,
+      "query_class": "current",
+      "storage": "versioned"
+    },
+    "memory_auto_share": {
+      "description": "The fraction of the fleet's capacity up to which the Spawner raises a node's reservation without asking the operator (architecture §2.3, §3.13.10).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 1,
+      "default": 0.25,
+      "query_class": "current",
+      "storage": "versioned"
+    },
     "catalog_presence_ttl": {
       "description": "How long the presence mark with which a network declares that it runs an entry lasts without renewal, in milliseconds; the Spawner renews it at a fifth of it (architecture §3.13.3, implementation §6, The initial Global Configuration).",
       "type": "integer",

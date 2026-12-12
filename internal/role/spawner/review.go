@@ -44,6 +44,9 @@ const (
 	// The widened floor is no higher than one a current narrowing gave up
 	// (architecture §3.13.4).
 	ReasonUndoesNarrowing = "undoes_narrowing"
+	// The reservation a death asks for waits for the operator in the
+	// entry's reservation-raise key (architecture §3.13.10).
+	ReasonMemoryGrowth = "memory_growth"
 )
 
 // The trigger_reason values the comparison resolves: low_score under
@@ -59,6 +62,8 @@ const (
 	// §3.13.4).
 	triggerLowUsage      = "low_usage"
 	triggerOuterGradient = "outer_gradient"
+	// A death by memory raises the reservation (architecture §3.13.10).
+	triggerMemoryExhausted = "memory_exhausted"
 )
 
 // reviewRequest is what the Spawner reads of a node_review.
@@ -71,8 +76,8 @@ type reviewRequest struct {
 }
 
 // review resolves a node_review along the path of architecture §3.13.4: the
-// filters over identifiers, the direct outcomes, the usage and radius
-// triggers and the comparison. A trigger_reason whose rule this Spawner does
+// filters over identifiers, the direct outcomes, the reservation raise, the
+// usage and radius triggers and the comparison. A trigger_reason whose rule this Spawner does
 // not build yet fails the review, which the Network Monitor snoozes as
 // snoozed (implementation §5.9).
 func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, error) {
@@ -105,7 +110,7 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 	}
 
 	switch req.TriggerReason {
-	case triggerNoDemand, triggerNoticeProvenance, triggerLowUsage, triggerOuterGradient,
+	case triggerNoDemand, triggerNoticeProvenance, triggerLowUsage, triggerOuterGradient, triggerMemoryExhausted,
 		triggerLowScore, triggerHighCost, triggerHighLatency, triggerRoutine:
 	default:
 		return failed(fmt.Errorf("the Spawner does not resolve %s yet", req.TriggerReason)), nil
@@ -124,6 +129,8 @@ func (s *spawner) review(ctx context.Context, a *claim.Assignment) (outcome, err
 		return s.lowUsage(ctx, cat, a, req, fleet, fleet[i])
 	case triggerOuterGradient:
 		return s.narrow(ctx, cat, a, req, fleet, fleet[i])
+	case triggerMemoryExhausted:
+		return s.raise(ctx, cat, a, req, fleet, fleet[i])
 	}
 	return s.compare(ctx, cat, a, req, fleet, fleet[i])
 }

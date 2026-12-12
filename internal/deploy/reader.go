@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/moby/moby/api/types/events"
 	"github.com/moby/moby/api/types/mount"
 	"github.com/moby/moby/client"
 
@@ -111,15 +113,22 @@ func (e *Engine) Census(ctx context.Context) ([]networkmonitor.Node, error) {
 
 // WatchRegistry calls changed on each Logic Container created or destroyed: a
 // change to the Active Node Registry, read from the engine's /events through
-// docker_reader (implementation §1.2.8). It returns when ctx ends or the
-// stream breaks.
-func (e *Engine) WatchRegistry(ctx context.Context, changed func()) error {
-	f := client.Filters{}.Add("type", "container").Add("label", labelTopic).Add("event", "create", "destroy")
+// docker_reader (implementation §1.2.8). It calls killed on each oom of a
+// Logic Container, with the node and the engine's time (implementation
+// §5.8): only the Logic Container carries the topic's label. It returns when
+// ctx ends or the stream breaks.
+func (e *Engine) WatchRegistry(ctx context.Context, changed func(), killed func(nodeID string, at time.Time)) error {
+	f := client.Filters{}.Add("type", "container").Add("label", labelTopic).
+		Add("event", string(events.ActionCreate), string(events.ActionDestroy), string(events.ActionOOM))
 	res := e.c.Events(ctx, client.EventsListOptions{Filters: f})
 	for {
 		select {
-		case <-res.Messages:
-			changed()
+		case m := <-res.Messages:
+			if m.Action != events.ActionOOM {
+				changed()
+			} else if id := m.Actor.Attributes[labelNode]; id != "" {
+				killed(id, time.Unix(0, m.TimeNano))
+			}
 		case err := <-res.Err:
 			return err
 		}

@@ -118,6 +118,10 @@ type Driver interface {
 	// zero if it fits, and a *Refusal if it does not fit even with the fleet
 	// empty (architecture §3.13.10).
 	Shortfall(ctx context.Context, p Provisioning) (int64, error)
+	// Capacity is the fleet's capacity, zero for none, and the Integration
+	// Sidecar's fixed reservation, both in MB (architecture §3.13.10,
+	// implementation §1.2.4).
+	Capacity() (fleetMB, sidecarMB int64)
 	// Document generates the embedding of a stored text under the network's
 	// embedding_model, encoded as the credentials carry it (architecture §3.7.3).
 	Document(ctx context.Context, text string) (modelID, vector string, err error)

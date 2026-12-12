@@ -39,6 +39,8 @@ type observer struct {
 	mu      sync.Mutex
 	fleet   []networkmonitor.Node
 	changed chan struct{}
+	// kills carries the deaths by memory the engine reports, by node.
+	kills chan string
 }
 
 func newObserver(t *testing.T, nodes ...string) *observer {
@@ -48,7 +50,7 @@ func newObserver(t *testing.T, nodes ...string) *observer {
 			"quality_window": 8, "min_observations": 2, "usage_window": 3,
 		})
 	})
-	o := &observer{Net: n, js: n.JetStream(n.Conn(bus.PublishScope.Role, nil)), changed: make(chan struct{}, 8)}
+	o := &observer{Net: n, js: n.JetStream(n.Conn(bus.PublishScope.Role, nil)), changed: make(chan struct{}, 8), kills: make(chan string, 8)}
 	for _, id := range nodes {
 		o.fleet = append(o.fleet, networkmonitor.Node{NodeID: id, Topic: topic})
 	}
@@ -59,13 +61,15 @@ func newObserver(t *testing.T, nodes ...string) *observer {
 				defer o.mu.Unlock()
 				return append([]networkmonitor.Node(nil), o.fleet...), nil
 			},
-			Watch: func(ctx context.Context, changed func()) error {
+			Watch: func(ctx context.Context, changed func(), killed func(string, time.Time)) error {
 				for {
 					select {
 					case <-ctx.Done():
 						return ctx.Err()
 					case <-o.changed:
 						changed()
+					case id := <-o.kills:
+						killed(id, time.Now())
 					}
 				}
 			},

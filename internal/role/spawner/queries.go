@@ -222,6 +222,7 @@ type LibraryEntry struct {
 	ArtifactSize   int64             `json:"artifact_size"`
 	DeletionMark   bool              `json:"deletion_mark"`
 	VetoMark       bool              `json:"veto_mark"`
+	MemoryGrowth   *memoryGrowth     `json:"memory_growth,omitempty"`
 	PresentIn      []string          `json:"present_in"`
 }
 
@@ -240,7 +241,7 @@ type floorHistoryRow struct {
 
 // library reads every entry of the Catalog with what this network knows of
 // it: its state, by cross-checking with the Active Node Registry, its floors,
-// its acquisition, its veto and the networks with a current presence mark
+// its acquisition, its veto, its reservation-raise key and the networks with a current presence mark
 // (architecture §3.13.3).
 func (s *spawner) library(ctx context.Context, cat Catalog) (*Library, error) {
 	entries, err := cat.Entries(ctx)
@@ -288,6 +289,10 @@ func (s *spawner) library(ctx context.Context, cat Catalog) (*Library, error) {
 	if err != nil {
 		return nil, err
 	}
+	growths, err := read(memoryGrowthPrefix, s.o.Network)
+	if err != nil {
+		return nil, err
+	}
 	acquisitions, err := read(acquisitionPrefix, s.o.Network)
 	if err != nil {
 		return nil, err
@@ -313,6 +318,12 @@ func (s *spawner) library(ctx context.Context, cat Catalog) (*Library, error) {
 			ArtifactSize: e.ArtifactSize, DeletionMark: e.DeletionMark,
 			VetoMark:     len(vetoes[e.ArtifactRef]) > 0,
 			ActiveFloors: []float64{}, FloorHistory: []floorHistoryRow{}, PresentIn: []string{},
+		}
+		for _, r := range growths[e.ArtifactRef] {
+			var g memoryGrowth
+			if json.Unmarshal(r.Value, &g) == nil {
+				le.MemoryGrowth = &g
+			}
 		}
 		for _, n := range running(fleet, e.ArtifactRef) {
 			le.ActiveFloors = append(le.ActiveFloors, n.SimilarityFloor)

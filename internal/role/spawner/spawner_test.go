@@ -239,8 +239,26 @@ type fakeDriver struct {
 	down    bool
 }
 
-// nodeMB is what each node of the fake reserves, both halves.
-const nodeMB = 288
+// nodeMB is what each node of the fake reserves by default, both halves, of
+// which sidecarMB is the Integration Sidecar's.
+const (
+	nodeMB    = 288
+	sidecarMB = 32
+)
+
+// reserves is what the node p brings up reserves, both halves.
+func reserves(p spawner.Provisioning) int64 {
+	if p.MemoryMB > 0 {
+		return p.MemoryMB + sidecarMB
+	}
+	return nodeMB
+}
+
+func (d *fakeDriver) Capacity() (int64, int64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.capacityMB, sidecarMB
+}
 
 func (d *fakeDriver) Shortfall(_ context.Context, p spawner.Provisioning) (int64, error) {
 	d.mu.Lock()
@@ -248,14 +266,14 @@ func (d *fakeDriver) Shortfall(_ context.Context, p spawner.Provisioning) (int64
 	if d.capacityMB == 0 {
 		return 0, nil
 	}
-	if nodeMB > d.capacityMB {
+	if reserves(p) > d.capacityMB {
 		return 0, spawner.Refuse(spawner.CodeCapacityExhausted, "does not fit")
 	}
 	var used int64
 	for _, n := range d.fleet {
 		used += n.MemoryMB
 	}
-	return max(0, used+nodeMB-d.capacityMB), nil
+	return max(0, used+reserves(p)-d.capacityMB), nil
 }
 
 func (d *fakeDriver) Document(_ context.Context, text string) (string, string, error) {
@@ -287,12 +305,12 @@ func (d *fakeDriver) Provision(_ context.Context, p spawner.Provisioning) (*spaw
 		floor = *p.Floor
 	}
 	d.fleet = append(d.fleet, spawner.Running{NodeID: id, Topic: p.Topic, ArtifactRef: p.Entry.ArtifactRef, ModelID: d.modelID,
-		SimilarityFloor: floor, MemoryMB: nodeMB, Provisioned: time.Now()})
+		SimilarityFloor: floor, MemoryMB: reserves(p), Provisioned: time.Now()})
 	vector := "AAAA"
 	if v, ok := d.vectors[p.Entry.CapabilityText]; ok {
 		vector = embedding.Encode(v)
 	}
-	return &spawner.Node{ID: id, ModelID: d.modelID, Embedding: vector, MemoryMB: 256}, nil
+	return &spawner.Node{ID: id, ModelID: d.modelID, Embedding: vector, MemoryMB: reserves(p) - sidecarMB}, nil
 }
 
 func (d *fakeDriver) Decommission(_ context.Context, n spawner.Running) error {
@@ -353,6 +371,9 @@ type fixture struct {
 	failures chan *nats.Msg
 	// monitor is the fake Network Monitor, nil with the real one.
 	monitor *fakeMonitor
+	// kills carries the deaths by memory the engine reports to the real
+	// Network Monitor, by node.
+	kills chan string
 }
 
 // embeddingModel is the network's embedding_model: the act resolves the space
@@ -386,6 +407,7 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 		driver:  &fakeDriver{renewals: map[string]int{}, modelID: modelID, vectors: map[string][]float32{}},
 		channel: n.ID("channel_operator"),
 		closes:  n.Tap("task.*." + n.ID("channel_operator") + ".*"),
+		kills:   make(chan string, 8),
 	}
 	f.cat.add(catalog.Entry{
 		Registration: catalog.Registration{Topic: "echo", ArtifactRef: echo, CapabilityText: "repeats", AuthorID: "seeding", Requires: map[string]json.RawMessage{}},
@@ -423,7 +445,7 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 			},
 			// The roster follows what the fake brings up and down, as
 			// docker_reader's events do.
-			Watch: func(ctx context.Context, changed func()) error {
+			Watch: func(ctx context.Context, changed func(), killed func(string, time.Time)) error {
 				t := time.NewTicker(200 * time.Millisecond)
 				defer t.Stop()
 				for {
@@ -432,6 +454,8 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 						return ctx.Err()
 					case <-t.C:
 						changed()
+					case id := <-f.kills:
+						killed(id, time.Now())
 					}
 				}
 			},

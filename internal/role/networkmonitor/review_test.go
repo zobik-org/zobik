@@ -130,3 +130,27 @@ func TestReviewSurvivesRestart(t *testing.T) {
 		}
 	}
 }
+
+// A death by memory of a node's Logic Container is reviewed on the first
+// occurrence, with no observations of the node, and carries memory_kills in
+// the vector; one of a node outside the roster has no key to count in
+// (architecture §3.12.2, implementation §5.8).
+func TestMemoryDeath(t *testing.T) {
+	o := newObserver(t, nodeA)
+	announced := o.Tap(bus.SubjectAnnounced(networkmonitor.TopicReview))
+	o.kills <- nodeB
+	if e, d := o.review(announced, 3*time.Second); e != nil {
+		t.Fatalf("reviewed a node outside the roster: %v", d)
+	}
+	o.kills <- nodeA
+	e, d := o.review(announced, 30*time.Second)
+	if e == nil {
+		t.Fatal("no review")
+	}
+	if d["trigger_reason"] != networkmonitor.ReasonMemoryExhausted || d["node_id"] != nodeA || d["n_observations"] != 0.0 {
+		t.Errorf("the review %v", d)
+	}
+	if signals, _ := d["signals"].(map[string]any); signals["memory_kills"] != 1.0 {
+		t.Errorf("the review's signals %v", d["signals"])
+	}
+}

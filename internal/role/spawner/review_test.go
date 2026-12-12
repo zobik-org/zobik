@@ -38,7 +38,7 @@ func (f *fixture) await(closes chan *nats.Msg, taskID string, within time.Durati
 // Monitor assembles it, and returns its TaskID.
 func (f *fixture) review(node, targetTopic, reason string) string {
 	f.T.Helper()
-	return f.reviewWith(node, targetTopic, reason, map[string]any{"n_observations": 0, "notice_provenance": 0})
+	return f.reviewWith(node, targetTopic, reason, map[string]any{"n_observations": 0, "notice_provenance": 0, "memory_kills": 0})
 }
 
 // reviewWith is review with the node's signal vector.
@@ -152,9 +152,7 @@ func TestNoDemand(t *testing.T) {
 
 // The filters over identifiers close no_action, snoozed for no_action_snooze:
 // a node this Spawner did not provision and a hitl_contact_* channel. A
-// target_topic other than the node's is rejected, and a trigger_reason whose
-// rule is not built fails the review without a code (architecture §3.13.4,
-// implementation §5.9).
+// target_topic other than the node's is rejected (architecture §3.13.4).
 func TestReviewFilters(t *testing.T) {
 	f := newVacancy(t)
 	node := f.provisioned()
@@ -176,8 +174,6 @@ func TestReviewFilters(t *testing.T) {
 			map[string]any{"action": "no_action", "reason": "hitl_channel", "snooze_until": snooze}},
 		{"another topic", node, "lookup", "no_demand", bus.TypeFailed,
 			map[string]any{"failure_code": "request_invalid"}},
-		{"unbuilt rule", node, "echo", "memory_exhausted", bus.TypeFailed,
-			map[string]any{"failure_code": nil, "failure_reason": "the Spawner does not resolve memory_exhausted yet"}},
 	} {
 		typ, data := f.await(closes, f.review(c.node, c.topic, c.reason), 30*time.Second)
 		if typ != c.typ {

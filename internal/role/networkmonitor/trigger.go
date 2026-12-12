@@ -29,6 +29,8 @@ func (a *Aggregate) condition(p Params, now time.Time, clock *admission) (string
 		return ReasonNoDemand, v
 	case v.IdleShare != nil && *v.IdleShare > p.MaxIdleShare && a.SinceRoster >= p.UsageWindow:
 		return ReasonLowUsage, v
+	case v.MemoryKills > 0:
+		return ReasonMemoryExhausted, v
 	case v.NObservations >= p.MinObservations && v.Score != nil && *v.Score < p.ScoreFloor:
 		return ReasonLowScore, v
 	case outerGradient(v, p):
