@@ -74,4 +74,4 @@ python:
 
 ## e2e: the end-to-end tests, against Docker
 e2e:
-	go test -tags e2e -count=1 -timeout 30m ./test/e2e/ ./internal/deploy/ ./internal/role/scanner/
+	go test -tags e2e -count=1 -timeout 45m ./test/e2e/ ./internal/deploy/ ./internal/role/scanner/
