@@ -1812,7 +1812,7 @@ On crossing a trace's threshold, the Tracing Collector executes the following ac
 | :--- | :--- | :--- | :--- |
 | `freeze:trace:<TraceID>` | Tracing Collector that owns the partition | Task Broker, on each admission (§3.15.3), presence only; Tracing Collector, on taking the partition, also the value | `coverage_lease_ttl`, renewed by the Tracing Collector while the trace stays frozen |
 | `coverage:<p>`—with the **`TraceID` range it covers** as value (§3.15.7) | Tracing Collector of partition `p` | Task Broker (§3.15.3), Network Monitor (§3.12.1) | `coverage_lease_ttl`, renewed periodically while the instance is operational |
-| `budget:<TraceID>` | Tracing Collector that owns the partition | Tracing Collector | retention of the `TraceID` (§3.4) |
+| `budget:<TraceID>` | Tracing Collector that owns the partition | Tracing Collector; Integration Sidecar, for the `evidence` of the gate (§3.16.4) | retention of the `TraceID` (§3.4) |
 | `budget_limit:<TraceID>` | Tracing Collector that owns the partition | Tracing Collector | retention of the `TraceID` (§3.4) |
 | `risk:coverage` | Network Monitor (§3.12.1) | Network Monitor | `coverage_lease_ttl`, renewed while any partition is without coverage |
 

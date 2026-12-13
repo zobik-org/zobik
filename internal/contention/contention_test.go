@@ -1,0 +1,46 @@
+package contention
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"testing"
+)
+
+func TestPosition(t *testing.T) {
+	id := "4bf92f3577b34da6a3ce929d0e0e4736"
+	sum := sha256.Sum256([]byte(id))
+	if got, want := Position(id), hex.EncodeToString(sum[:8]); hexOf(got) != want {
+		t.Errorf("Position = %s, want %s", hexOf(got), want)
+	}
+}
+
+func hexOf(p uint64) string {
+	b := make([]byte, 8)
+	for i := range 8 {
+		b[i] = byte(p >> (56 - 8*i))
+	}
+	return hex.EncodeToString(b)
+}
+
+func TestCovers(t *testing.T) {
+	id := "4bf92f3577b34da6a3ce929d0e0e4736"
+	p := hexOf(Position(id))
+	cases := []struct {
+		name string
+		r    Range
+		want bool
+	}{
+		{"the whole ring", WholeRing, true},
+		{"a range that starts at it", Range{p, "ffffffffffffffff"}, true},
+		{"a range that ends at it", Range{"0000000000000000", p}, true},
+		{"a range past it", Range{hexOf(Position(id) + 1), "ffffffffffffffff"}, false},
+		{"a range that wraps around it", Range{hexOf(Position(id) + 1), p}, true},
+		{"a range that wraps past it", Range{hexOf(Position(id) + 1), hexOf(Position(id) - 1)}, false},
+		{"a malformed range", Range{"0", "f"}, false},
+	}
+	for _, c := range cases {
+		if got := c.r.Covers(id); got != c.want {
+			t.Errorf("%s: Covers = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

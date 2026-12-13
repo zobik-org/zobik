@@ -46,7 +46,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		if kv, err = js.KeyValue(ctx, bus.BucketTasks); err != nil {
 			return err
 		}
-		return followRetention(ctx, js, p.retentionGrace)
+		return bus.FollowLifetime(ctx, js, bus.BucketTasks, p.retentionGrace)
 	}); err != nil {
 		return err
 	}
@@ -151,7 +151,7 @@ func (b *broker) followConfig(ctx context.Context, l *role.Loop) error {
 			var p *params
 			if p, err = readParams(head.Values); err == nil {
 				if old := b.params.Load().retentionGrace; p.retentionGrace != old {
-					if err = followRetention(opCtx, b.js, p.retentionGrace); err != nil {
+					if err = bus.FollowLifetime(opCtx, b.js, bus.BucketTasks, p.retentionGrace); err != nil {
 						p.retentionGrace = old // tried again on the next read
 					}
 				}

@@ -83,7 +83,7 @@ func New(t *testing.T, edit func(globalconfig.Values)) *Net {
 	if err := bus.EnsureStreams(ctx, n.Console); err != nil {
 		t.Fatal(err)
 	}
-	if err := bus.EnsureBuckets(ctx, n.Console, time.Hour); err != nil {
+	if err := bus.EnsureBuckets(ctx, n.Console, bus.TestLifetimes); err != nil {
 		t.Fatal(err)
 	}
 	if err := globalconfig.WriteV0(ctx, n.Console, globalconfig.Record{

@@ -70,6 +70,12 @@ func TestV0(t *testing.T) {
 		"outer_reopen_threshold":          `0.05`,
 		"outer_cost_threshold":            `0.5`,
 		"outer_duration_threshold":        `0.5`,
+		"trace_budget_cost":               `5`,
+		"trace_budget_reopens":            `20`,
+		"trace_budget_extension_cost":     `5`,
+		"trace_budget_extension_reopens":  `10`,
+		"coverage_lease_ttl":              `30000`,
+		"budget_coverage_policy":          `"fail_closed"`,
 	}
 	v0 := s.V0()
 	if len(v0) != len(want) {

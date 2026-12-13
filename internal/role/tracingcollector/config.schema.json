@@ -1,0 +1,45 @@
+{
+  "description": "The Global Configuration keys the Tracing Collector reads (architecture §2.3, implementation §1.2.5). Durations are integers in milliseconds.",
+  "properties": {
+    "trace_budget_cost": {
+      "description": "The accumulated cost of a TraceID, in cost_unit, whose crossing freezes the trace and asks the operator (architecture §3.15.1).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 5,
+      "query_class": "pinned",
+      "storage": "versioned"
+    },
+    "trace_budget_reopens": {
+      "description": "The accumulated reopens of a TraceID whose crossing freezes the trace and asks the operator (architecture §3.15.1).",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "default": 20,
+      "query_class": "pinned",
+      "storage": "versioned"
+    },
+    "trace_budget_extension_cost": {
+      "description": "What a continue raises a trace's cost ceiling by over its accumulated cost, in cost_unit (architecture §3.15.6).",
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "default": 5,
+      "query_class": "pinned",
+      "storage": "versioned"
+    },
+    "trace_budget_extension_reopens": {
+      "description": "What a continue raises a trace's reopen ceiling by over its accumulated reopens (architecture §3.15.6).",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "default": 10,
+      "query_class": "pinned",
+      "storage": "versioned"
+    },
+    "coverage_lease_ttl": {
+      "description": "How long a Tracing Collector partition's coverage lease and a trace-freeze mark last without renewal, in milliseconds (architecture §3.15.7).",
+      "type": "integer",
+      "exclusiveMinimum": 0,
+      "default": 30000,
+      "query_class": "current",
+      "storage": "versioned"
+    }
+  }
+}

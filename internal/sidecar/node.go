@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -52,6 +53,9 @@ type node struct {
 	// against, and egress executes the calls (architecture §3.16.4).
 	root   string
 	egress *egress.Executor
+	// budget is the Contention Registry's budget bucket, once bound: the gate
+	// reads the trace's accumulated cost from it (architecture §3.16.4).
+	budget atomic.Pointer[jetstream.KeyValue]
 
 	mu      sync.Mutex
 	session *session

@@ -15,6 +15,10 @@ const (
 	StreamHistory = "config_history"
 	// SubjectHistory prefixes each published version: config.history.<config_version>.
 	SubjectHistory = "config.history"
+	// BucketContention and BucketBudget are the Contention Registry, one bucket
+	// per lifetime (architecture §3.15.2, implementation §1.2.10).
+	BucketContention = "contention"
+	BucketBudget     = "budget"
 )
 
 // ConsoleScope is the console's: it creates and updates the streams, consumers
@@ -171,12 +175,26 @@ var SpawnerScope = Scope{
 }
 
 // TracingCollectorScope is the Tracing Collector's: it observes every event that
-// carries traceparent (architecture §3.2), and claims and closes trace_query
-// (architecture §3.10).
+// carries traceparent (architecture §3.2), claims and closes trace_query
+// (architecture §3.10), and writes the Contention Registry's keys and the
+// lifetime of its buckets (architecture §3.15.2, implementation §1.2.10).
 var TracingCollectorScope = Scope{
-	Role:      "tracing_collector",
-	Publish:   join(consumerPub, configRead, participant),
+	Role: "tracing_collector",
+	Publish: join(consumerPub, configRead, participant,
+		kvWrite(BucketContention), kvWrite(BucketBudget)),
 	Subscribe: inboxSub,
+}
+
+// kvWrite reads, writes and lists a bucket and updates its stream's lifetime.
+func kvWrite(bucket string) []string {
+	return []string{
+		"$KV." + bucket + ".>",
+		"$JS.API.STREAM.INFO.KV_" + bucket,
+		"$JS.API.STREAM.UPDATE.KV_" + bucket,
+		"$JS.API.DIRECT.GET.KV_" + bucket + ".>",
+		"$JS.API.CONSUMER.CREATE.KV_" + bucket + ".>",
+		"$JS.API.CONSUMER.DELETE.KV_" + bucket + ".>",
+	}
 }
 
 // NetworkMonitorScope is the Network Monitor's: it observes the task, prop and
@@ -212,9 +230,14 @@ var RoleScopes = []Scope{ConfigScope, TaskBrokerScope, ContextScope, ChannelScop
 // (implementation §1.2.1). Its signing key is not the console's: the Spawner
 // keeps it in its volume and issues the fleet's identities with it
 // (implementation §6, The root and the split Operator Channel). It reads the
-// rates bucket without writing it (implementation §8.5).
+// rates bucket without writing it (implementation §8.5), and a trace's
+// accumulated budget for the gates it opens (implementation §1.2.1).
 var NodeScope = Scope{
-	Role:      "node",
-	Publish:   join(consumerPub, configRead, ratesRead, participant, []string{"task.announced.>"}),
+	Role: "node",
+	Publish: join(consumerPub, configRead, ratesRead, participant, []string{
+		"task.announced.>",
+		"$JS.API.STREAM.INFO.KV_" + BucketBudget,
+		"$JS.API.DIRECT.GET.KV_" + BucketBudget + ".$KV." + BucketBudget + ".budget.>",
+	}),
 	Subscribe: inboxSub,
 }

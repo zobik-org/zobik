@@ -9,7 +9,6 @@ import (
 
 	"github.com/nats-io/nats.go/jetstream"
 
-	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/globalconfig"
 )
 
@@ -58,23 +57,6 @@ func (p *params) backoff(n int) time.Duration {
 		d *= 2
 	}
 	return min(d, p.backoffMax)
-}
-
-// followRetention gives the tasks bucket a lifetime of context_retention_grace,
-// counted from the last write of each key (implementation §1.2.7). It edits the
-// MaxAge of the bucket's stream and keeps the rest of its configuration.
-func followRetention(ctx context.Context, js jetstream.JetStream, grace time.Duration) error {
-	s, err := js.Stream(ctx, "KV_"+bus.BucketTasks)
-	if err != nil {
-		return err
-	}
-	cfg := s.CachedInfo().Config
-	if cfg.MaxAge == grace {
-		return nil
-	}
-	cfg.MaxAge = grace
-	_, err = js.UpdateStream(ctx, cfg)
-	return err
 }
 
 // pinned reads similarity_precision_decimals from the snapshot a trace pinned

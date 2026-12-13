@@ -3,6 +3,7 @@ package sidecar
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"time"
 
 	"github.com/google/uuid"
@@ -11,6 +12,7 @@ import (
 
 	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/claim"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/egress"
 	"zobik.org/zobik/internal/signing"
 	nriv1 "zobik.org/zobik/proto/zobik/nri/v1"
@@ -49,6 +51,9 @@ func (n *node) gate(ctx context.Context, a *claim.Assignment, req *nriv1.EgressR
 		return nil, nil, status.Error(codes.Internal, err.Error())
 	}
 	evidence := map[string]any{"trace_id": bus.TraceID(a.Assigned.TraceParent), "task_id": a.TaskID}
+	if cost, ok := n.traceCost(ctx, bus.TraceID(a.Assigned.TraceParent)); ok {
+		evidence["cost"] = cost
+	}
 	data := map[string]any{
 		"kind": "gate_approval", "scope": "call", "since": g.at.Format(time.RFC3339Nano),
 		"options": []string{decisionApprove, decisionDeny}, "outcome_if_silent": decisionDeny,
@@ -185,4 +190,35 @@ func (n *node) forgetLineage(l *lineage) {
 			delete(n.subtasks, id)
 		}
 	}
+}
+
+// budgetTimeout bounds the read of a trace's budget, which delays the gate.
+const budgetTimeout = time.Second
+
+// traceCost is the trace's accumulated cost, as budget:<TraceID> holds it
+// (architecture §3.15.2, §3.16.4). Without the key, or without reaching it,
+// the gate goes without the cost: the field is optional, and a zero would say
+// the trace spent nothing.
+func (n *node) traceCost(ctx context.Context, traceID string) (float64, bool) {
+	ctx, cancel := context.WithTimeout(ctx, budgetTimeout)
+	defer cancel()
+	kv := n.budget.Load()
+	if kv == nil {
+		bound, err := n.js.KeyValue(ctx, bus.BucketBudget)
+		if err != nil {
+			log.Printf("sidecar: reading the budget of %s: %v", traceID, err)
+			return 0, false
+		}
+		kv = &bound
+		n.budget.Store(kv)
+	}
+	b, _, err := contention.ReadBudget(ctx, *kv, traceID)
+	if err != nil {
+		log.Printf("sidecar: reading the budget of %s: %v", traceID, err)
+		return 0, false
+	}
+	if b == nil {
+		return 0, false
+	}
+	return b.Cost, true
 }
