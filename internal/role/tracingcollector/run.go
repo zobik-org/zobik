@@ -74,8 +74,10 @@ type collector struct {
 
 	// The half that enforces the budget (architecture §3.15.2).
 	budgets *budgets
-	// renewed is when each trace's budget keys were last written.
+	// renewed is when each trace's budget keys were last both rewritten.
 	renewed map[string]time.Time
+	// grace is context_retention_grace as of the last head read, in nanoseconds.
+	grace atomic.Int64
 }
 
 // Run is the tracing_collector role: it rebuilds the traces from what crosses
@@ -135,11 +137,13 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
 	}
 	c.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
+	c.grace.Store(int64(head.Duration("context_retention_grace")))
 	// The coverage lease is claimed once the live traces' budgets are loaded
-	// (architecture §3.15.7).
-	if err := role.Retry(ctx, l, opTimeout, c.loadBudgets); err != nil {
+	// and the events stored meanwhile are counted (architecture §3.15.7).
+	if err := c.loadBudgets(ctx, l); err != nil {
 		return err
 	}
+	loadedAt := time.Now()
 	// The role returns once its readers and its answers have stopped, so a new
 	// instance over the same volume never shares the consumers with one still
 	// applying.
@@ -149,7 +153,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	for f, cons := range consumers {
 		readers.Go(func() { c.consume(ctx, rt.Loop(f, time.Minute), f, cons) })
 	}
-	readers.Go(func() { c.cover(ctx, rt.Loop("coverage", time.Minute), js, contentionKV) })
+	readers.Go(func() { c.cover(ctx, rt.Loop("coverage", time.Minute), js, contentionKV, loadedAt) })
 	rt.SetReady(true)
 
 	t := time.NewTicker(exportEvery)
@@ -162,6 +166,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		case now := <-t.C:
 			l.Mark()
 			c.export(ctx)
+			c.renewDue(ctx, l, now)
 			if now.Before(next) {
 				continue
 			}
@@ -386,11 +391,9 @@ func (c *collector) sweep(ctx context.Context, js jetstream.JetStream, now time.
 	}
 	grace := time.Duration(graceMs) * time.Millisecond
 	c.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
+	c.grace.Store(int64(grace))
 	if err := bus.FollowLifetime(ctx, js, bus.BucketBudget, grace); err != nil {
-		return fmt.Errorf("the budget bucket's lifetime: %w", err)
-	}
-	if err := c.renewBudgets(ctx, grace, now); err != nil {
-		return err
+		log.Printf("tracing_collector: the budget bucket's lifetime: %v", err)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()

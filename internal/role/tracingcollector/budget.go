@@ -134,7 +134,7 @@ func (b *budgets) renew(ctx context.Context, traceID string, count contention.Bu
 }
 
 // countBudget writes the budget of the trace f belongs to after applying f,
-// and renews it one last time when f closes the root.
+// and renews its keys one last time when f closes the root.
 func (c *collector) countBudget(ctx context.Context, traceID string, f fact) error {
 	closesRoot := f.Task == traceID && outcomes[f.Type] != ""
 	if !f.counts() && !closesRoot {
@@ -152,28 +152,31 @@ func (c *collector) countBudget(ctx context.Context, traceID string, f fact) err
 	}
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
-	var held contention.Budget
-	var err error
 	if closesRoot {
-		held, err = c.budgets.renew(ctx, traceID, count)
-	} else {
-		held, err = c.budgets.write(ctx, traceID, count, false)
+		held, err := c.budgets.renew(ctx, traceID, count)
+		if err != nil {
+			return err
+		}
+		return c.reconcile(traceID, held, time.Now())
 	}
+	held, err := c.budgets.write(ctx, traceID, count, false)
 	if err != nil {
 		return err
 	}
-	return c.reconcile(traceID, held, time.Now())
+	return c.reconcile(traceID, held, time.Time{})
 }
 
-// reconcile records that the trace's keys were written at, and takes into its
-// base what the registry holds beyond the trace's own facts: what another
-// instance counted from events this volume never kept. The events that follow
-// add to it instead of hiding under it. It compares against the facts the
-// trace holds now, which a write from another goroutine may have counted.
-func (c *collector) reconcile(traceID string, held contention.Budget, at time.Time) error {
+// reconcile takes into the trace's base what the registry holds beyond the
+// trace's own facts: what another instance counted from events this volume
+// never kept. The events that follow add to it instead of hiding under it. It
+// compares against the facts the trace holds now, which a write from another
+// goroutine may have counted. A renewal records when both keys were rewritten.
+func (c *collector) reconcile(traceID string, held contention.Budget, renewed time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.renewed[traceID] = at
+	if !renewed.IsZero() {
+		c.renewed[traceID] = renewed
+	}
 	t := c.traces[traceID]
 	if t == nil {
 		return nil
@@ -195,11 +198,11 @@ func (c *collector) reconcile(traceID string, held contention.Budget, at time.Ti
 	return nil
 }
 
-// renewBudgets rewrites the budget keys of each live trace whose last write is
-// a third of context_retention_grace old (implementation §6, The initial
-// Global Configuration). A trace whose root closed was renewed one last time
-// at its close, and is left to expire.
-func (c *collector) renewBudgets(ctx context.Context, grace time.Duration, now time.Time) error {
+// renewBudgets rewrites the budget keys of each live trace last renewed before
+// before. A trace whose root closed was renewed one last time at its close, and
+// is left to expire. A trace that fails is logged and left for the next pass,
+// and the rest go on; it returns how many failed.
+func (c *collector) renewBudgets(ctx context.Context, l *role.Loop, before time.Time) int {
 	type due struct {
 		id    string
 		count contention.Budget
@@ -207,50 +210,82 @@ func (c *collector) renewBudgets(ctx context.Context, grace time.Duration, now t
 	var list []due
 	c.mu.Lock()
 	for id, t := range c.traces {
-		if t.rootClosed() || now.Sub(c.renewed[id]) < grace/3 {
+		if !c.renewed[id].Before(before) || t.rootClosed() {
 			continue
 		}
 		list = append(list, due{id, t.accumulated()})
 	}
 	c.mu.Unlock()
+	failed := 0
 	for _, d := range list {
+		l.Mark()
 		rctx, cancel := context.WithTimeout(ctx, opTimeout)
 		held, err := c.budgets.renew(rctx, d.id, d.count)
 		cancel()
-		if err != nil {
-			return fmt.Errorf("renewing the budget of %s: %w", d.id, err)
+		if err == nil {
+			err = c.reconcile(d.id, held, time.Now())
 		}
-		if err := c.reconcile(d.id, held, now); err != nil {
-			return err
+		if err != nil {
+			log.Printf("tracing_collector: renewing the budget of %s: %v", d.id, err)
+			failed++
+		}
+	}
+	return failed
+}
+
+// renewDue renews the budget keys of each live trace whose last renewal is a
+// third of context_retention_grace old (implementation §6, The initial Global
+// Configuration).
+func (c *collector) renewDue(ctx context.Context, l *role.Loop, now time.Time) {
+	c.renewBudgets(ctx, l, now.Add(-time.Duration(c.grace.Load())/3))
+}
+
+// loadBudgets is the first half of the precondition for claiming the coverage
+// lease: every live trace's budget is in the registry, and the registry's is in
+// the trace (architecture §3.15.7). It renews each one, and retries only those
+// that failed.
+func (c *collector) loadBudgets(ctx context.Context, l *role.Loop) error {
+	start := time.Now()
+	for c.renewBudgets(ctx, l, start) > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
 		}
 	}
 	return nil
 }
 
-// loadBudgets is the precondition for claiming the coverage lease: every live
-// trace's budget is in the registry, and the registry's is in the trace, before
-// the lease declares the range enforced (architecture §3.15.7). It writes each
-// one as a renewal.
-func (c *collector) loadBudgets(ctx context.Context) error {
-	return c.renewBudgets(ctx, 0, time.Now())
+// caughtUp says whether every family has been read up to since: the events
+// stored while the role was down are applied, and counted.
+func (c *collector) caughtUp(since time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, f := range families {
+		if r, ok := c.read[f]; !ok || r.Before(since) {
+			return false
+		}
+	}
+	return true
 }
 
 // The coverage lease of the single instance, which owns the whole ring
 // (implementation §1.2.10).
 var lease = contention.WholeRing
 
-// cover keeps the contention bucket's lifetime on coverage_lease_ttl and
-// renews coverage:<p> at a third of it, while the role runs (architecture
-// §3.15.7, implementation §6, The initial Global Configuration). The budget
-// bucket follows context_retention_grace in the sweep.
-func (c *collector) cover(ctx context.Context, l *role.Loop, js jetstream.JetStream, kv jetstream.KeyValue) {
+// cover claims coverage:<p> once every family has been read up to since, and
+// renews it at a third of coverage_lease_ttl while the role runs; it keeps the
+// contention bucket's lifetime on coverage_lease_ttl (architecture §3.15.7,
+// implementation §6, The initial Global Configuration). The budget bucket
+// follows context_retention_grace in the sweep.
+func (c *collector) cover(ctx context.Context, l *role.Loop, js jetstream.JetStream, kv jetstream.KeyValue, since time.Time) {
 	value, _ := json.Marshal(lease)
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
 	var next time.Time
 	for {
 		l.Mark()
-		if now := time.Now(); !now.Before(next) {
+		if now := time.Now(); !now.Before(next) && c.caughtUp(since) {
 			ttl, err := c.renewLease(ctx, js, kv, value)
 			if err != nil {
 				log.Printf("tracing_collector: renewing coverage: %v", err)
@@ -274,8 +309,10 @@ func (c *collector) renewLease(ctx context.Context, js jetstream.JetStream, kv j
 	if err != nil {
 		return 0, err
 	}
+	// The lease does not depend on the lifetime: a failed adjustment is retried
+	// on the next renewal.
 	if err := bus.FollowLifetime(ctx, js, bus.BucketContention, ttl); err != nil {
-		return 0, err
+		log.Printf("tracing_collector: the contention bucket's lifetime: %v", err)
 	}
 	_, err = kv.Put(ctx, contention.CoverageKey(lease), value)
 	return ttl, err

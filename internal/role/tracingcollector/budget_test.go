@@ -104,10 +104,10 @@ func TestBudgetRereadEvent(t *testing.T) {
 	f.awaitBudget(budget, contention.Budget{Cost: 0.75})
 }
 
-// A restart loads the live traces' budgets before claiming the lease: what the
-// registry holds beyond the role's own events, as another instance counted it
-// during a rebalancing, is renewed and kept, and the events that follow add to
-// it (architecture §3.15.7).
+// A restart loads the live traces' budgets and counts the events stored while
+// it was down before claiming the lease: what the registry holds beyond the
+// role's own events, as another instance counted it during a rebalancing, is
+// renewed and kept, and the events that follow add to it (architecture §3.15.7).
 func TestBudgetRestart(t *testing.T) {
 	f := newFixture(t, &backend{}, func(v globalconfig.Values) {
 		testnet.Set(v, map[string]any{"coverage_lease_ttl": 1500})
@@ -135,6 +135,7 @@ func TestBudgetRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.spend(uuid.NewString(), 0.25) // stored while the role is down
 
 	f.start()
 	deadline = time.Now().Add(10 * time.Second)
@@ -154,8 +155,12 @@ func TestBudgetRestart(t *testing.T) {
 	if e.Revision() <= written {
 		t.Error("the lease was claimed before the trace's budget was renewed")
 	}
+	var have contention.Budget
+	if err := json.Unmarshal(e.Value(), &have); err != nil || math.Abs(have.Cost-2.25) > 1e-9 || have.Reopens != 1 {
+		t.Errorf("the lease was claimed with the budget at %s, want the event stored meanwhile counted", e.Value())
+	}
 	f.spend(uuid.NewString(), 0.5)
-	f.awaitBudget(budget, contention.Budget{Cost: 2.5, Reopens: 1})
+	f.awaitBudget(budget, contention.Budget{Cost: 2.75, Reopens: 1})
 }
 
 // A trace the role starts keeping adds to what the registry already holds for it.

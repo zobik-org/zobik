@@ -192,19 +192,27 @@ func (n *node) forgetLineage(l *lineage) {
 	}
 }
 
+// budgetTimeout bounds the read of a trace's budget, which delays the gate.
+const budgetTimeout = time.Second
+
 // traceCost is the trace's accumulated cost, as budget:<TraceID> holds it
 // (architecture §3.15.2, §3.16.4). Without the key, or without reaching it,
 // the gate goes without the cost: the field is optional, and a zero would say
 // the trace spent nothing.
 func (n *node) traceCost(ctx context.Context, traceID string) (float64, bool) {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, budgetTimeout)
 	defer cancel()
-	kv, err := n.js.KeyValue(ctx, bus.BucketBudget)
-	if err != nil {
-		log.Printf("sidecar: reading the budget of %s: %v", traceID, err)
-		return 0, false
+	kv := n.budget.Load()
+	if kv == nil {
+		bound, err := n.js.KeyValue(ctx, bus.BucketBudget)
+		if err != nil {
+			log.Printf("sidecar: reading the budget of %s: %v", traceID, err)
+			return 0, false
+		}
+		kv = &bound
+		n.budget.Store(kv)
 	}
-	b, _, err := contention.ReadBudget(ctx, kv, traceID)
+	b, _, err := contention.ReadBudget(ctx, *kv, traceID)
 	if err != nil {
 		log.Printf("sidecar: reading the budget of %s: %v", traceID, err)
 		return 0, false
