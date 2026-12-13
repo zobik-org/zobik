@@ -285,7 +285,7 @@ func TestRatesBucket(t *testing.T) {
 		t.Fatal(err)
 	}
 	admin, _ := jetstream.New(console)
-	if err := EnsureBuckets(ctx, admin, time.Hour); err != nil {
+	if err := EnsureBuckets(ctx, admin, TestLifetimes); err != nil {
 		t.Fatal(err)
 	}
 	written, err := admin.KeyValue(ctx, BucketRates)

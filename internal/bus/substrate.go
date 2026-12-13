@@ -115,12 +115,20 @@ var historyStream = jetstream.StreamConfig{
 	AllowDirect: true,
 }
 
+// Lifetimes are the starting lifetimes of the buckets whose lifetime a role
+// adjusts from then on (implementation §1.2.7, §1.2.10).
+type Lifetimes struct {
+	Tasks      time.Duration
+	Budget     time.Duration
+	Contention time.Duration
+}
+
 // EnsureBuckets creates the Config Store's head and history, the rates bucket,
-// empty, the Network Monitor's bucket and the Task Broker's (implementation
-// §1.2.5, §1.2.7, §1.2.8, §8.5). The task bucket's lifetime
-// starts at tasksTTL; from then on the Task Broker adjusts it, so an existing
-// bucket is left as it is.
-func EnsureBuckets(ctx context.Context, js jetstream.JetStream, tasksTTL time.Duration) error {
+// empty, the Network Monitor's bucket, the Task Broker's and the Contention
+// Registry's (implementation §1.2.5, §1.2.7, §1.2.8, §1.2.10, §8.5). The
+// buckets in Lifetimes start at theirs; from then on a role adjusts each, so an
+// existing one is left as it is.
+func EnsureBuckets(ctx context.Context, js jetstream.JetStream, l Lifetimes) error {
 	if _, err := js.CreateOrUpdateStream(ctx, historyStream); err != nil {
 		return fmt.Errorf("bus: stream %s: %w", StreamHistory, err)
 	}
@@ -148,14 +156,48 @@ func EnsureBuckets(ctx context.Context, js jetstream.JetStream, tasksTTL time.Du
 	}); err != nil {
 		return fmt.Errorf("bus: bucket %s: %w", BucketMonitor, err)
 	}
-	_, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
-		Bucket:  BucketTasks,
-		History: 1,
-		TTL:     tasksTTL,
-		Storage: jetstream.FileStorage,
-	})
-	if err != nil && !errors.Is(err, jetstream.ErrBucketExists) {
-		return fmt.Errorf("bus: bucket %s: %w", BucketTasks, err)
+	for bucket, ttl := range map[string]time.Duration{
+		BucketTasks:      l.Tasks,
+		BucketBudget:     l.Budget,
+		BucketContention: l.Contention,
+	} {
+		_, err := js.CreateKeyValue(ctx, jetstream.KeyValueConfig{
+			Bucket:  bucket,
+			History: 1,
+			TTL:     ttl,
+			Storage: jetstream.FileStorage,
+		})
+		if err != nil && !errors.Is(err, jetstream.ErrBucketExists) {
+			return fmt.Errorf("bus: bucket %s: %w", bucket, err)
+		}
 	}
 	return nil
+}
+
+// kvDuplicates is the deduplication window NATS gives a bucket with no lifetime
+// or a longer one.
+const kvDuplicates = 2 * time.Minute
+
+// TestLifetimes are the lifetimes the tests create the buckets with.
+var TestLifetimes = Lifetimes{Tasks: time.Hour, Budget: time.Hour, Contention: time.Minute}
+
+// FollowLifetime gives a bucket the lifetime d, counted from the last write of
+// each key, if it has another: the role that renews a bucket's keys adjusts its
+// MaxAge to the current Global Configuration (implementation §1.2.10). The
+// stream's deduplication window cannot outlast its MaxAge, so it follows it
+// as when the bucket is created: two minutes, or the lifetime if shorter. It
+// keeps the rest of the stream's configuration.
+func FollowLifetime(ctx context.Context, js jetstream.JetStream, bucket string, d time.Duration) error {
+	s, err := js.Stream(ctx, "KV_"+bucket)
+	if err != nil {
+		return err
+	}
+	cfg := s.CachedInfo().Config
+	window := min(kvDuplicates, d)
+	if cfg.MaxAge == d && cfg.Duplicates == window {
+		return nil
+	}
+	cfg.MaxAge, cfg.Duplicates = d, window
+	_, err = js.UpdateStream(ctx, cfg)
+	return err
 }

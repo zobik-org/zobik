@@ -17,6 +17,7 @@ import (
 
 	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/claim"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/globalconfig"
 	"zobik.org/zobik/internal/role"
 	contextv1 "zobik.org/zobik/proto/zobik/context/v1"
@@ -70,6 +71,11 @@ type collector struct {
 	answering sync.WaitGroup
 	// leaseTTL is task_lease_ttl as of the last head read, in nanoseconds.
 	leaseTTL atomic.Int64
+
+	// The half that enforces the budget (architecture §3.15.2).
+	budgets *budgets
+	// renewed is when each trace's budget keys were last written.
+	renewed map[string]time.Time
 }
 
 // Run is the tracing_collector role: it rebuilds the traces from what crosses
@@ -108,6 +114,16 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	if err := role.Retry(ctx, l, opTimeout, o.Backend.Reach); err != nil {
 		return err
 	}
+	var budgetKV, contentionKV jetstream.KeyValue
+	if err := role.Retry(ctx, l, opTimeout, func(ctx context.Context) error {
+		if budgetKV, err = js.KeyValue(ctx, bus.BucketBudget); err != nil {
+			return err
+		}
+		contentionKV, err = js.KeyValue(ctx, bus.BucketContention)
+		return err
+	}); err != nil {
+		return err
+	}
 	conn, err := grpc.NewClient(o.ContextAddr, grpc.WithTransportCredentials(rt.RPCCredentials()))
 	if err != nil {
 		return err
@@ -116,8 +132,14 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	c := &collector{
 		store: store, backend: o.Backend, res: res, traces: loaded, read: map[string]time.Time{},
 		id: rt.ID, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
+		budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
 	}
 	c.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
+	// The coverage lease is claimed once the live traces' budgets are loaded
+	// (architecture §3.15.7).
+	if err := role.Retry(ctx, l, opTimeout, c.loadBudgets); err != nil {
+		return err
+	}
 	// The role returns once its readers and its answers have stopped, so a new
 	// instance over the same volume never shares the consumers with one still
 	// applying.
@@ -127,6 +149,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	for f, cons := range consumers {
 		readers.Go(func() { c.consume(ctx, rt.Loop(f, time.Minute), f, cons) })
 	}
+	readers.Go(func() { c.cover(ctx, rt.Loop("coverage", time.Minute), js, contentionKV) })
 	rt.SetReady(true)
 
 	t := time.NewTicker(exportEvery)
@@ -205,9 +228,14 @@ func (c *collector) handle(ctx context.Context, m jetstream.Msg) {
 		m.Ack()
 		return
 	}
-	if err := c.apply(traceID, f); err != nil {
+	if err := c.apply(ctx, traceID, f); err != nil {
 		log.Printf("tracing_collector: keeping %s: %v", e.ID, err)
 		m.Nak()
+		return
+	}
+	if err := c.countBudget(ctx, traceID, f); err != nil {
+		log.Printf("tracing_collector: counting %s in the budget of %s: %v", e.ID, traceID, err)
+		m.NakWithDelay(time.Second)
 		return
 	}
 	if err := c.claimEvent(ctx, &e, f, m.Subject()); err != nil {
@@ -218,12 +246,27 @@ func (c *collector) handle(ctx context.Context, m jetstream.Msg) {
 	m.Ack()
 }
 
-func (c *collector) apply(traceID string, f fact) error {
+// apply keeps f in its trace. A trace the role starts keeping takes as its base
+// what the registry already holds for it (implementation §1.2.10).
+func (c *collector) apply(ctx context.Context, traceID string, f fact) error {
+	c.mu.Lock()
+	known := c.traces[traceID] != nil
+	c.mu.Unlock()
+	var base contention.Budget
+	if !known {
+		bctx, cancel := context.WithTimeout(ctx, opTimeout)
+		var err error
+		base, err = c.budgets.base(bctx, traceID)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("reading the budget: %w", err)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	t := c.traces[traceID]
 	if t == nil {
-		t = &trace{ID: traceID}
+		t = &trace{ID: traceID, Base: base}
 	}
 	if !t.add(f) {
 		return nil
@@ -343,6 +386,12 @@ func (c *collector) sweep(ctx context.Context, js jetstream.JetStream, now time.
 	}
 	grace := time.Duration(graceMs) * time.Millisecond
 	c.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
+	if err := bus.FollowLifetime(ctx, js, bus.BucketBudget, grace); err != nil {
+		return fmt.Errorf("the budget bucket's lifetime: %w", err)
+	}
+	if err := c.renewBudgets(ctx, grace, now); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for id, t := range c.traces {
@@ -353,6 +402,7 @@ func (c *collector) sweep(ctx context.Context, js jetstream.JetStream, now time.
 			return err
 		}
 		delete(c.traces, id)
+		delete(c.renewed, id)
 	}
 	return nil
 }

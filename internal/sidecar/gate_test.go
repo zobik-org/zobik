@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/embedding"
 	"zobik.org/zobik/internal/globalconfig"
 	"zobik.org/zobik/internal/signing"
@@ -116,6 +117,17 @@ func TestGate(t *testing.T) {
 	if !strings.HasPrefix(details["digest"].(string), "sha256:") {
 		t.Errorf("the digest: %v", details["digest"])
 	}
+	// Without budget:<TraceID>, the gate goes without the trace's cost.
+	if _, ok := evidence["cost"]; ok {
+		t.Errorf("a cost without a budget: %v", evidence)
+	}
+	budget, err := f.JetStream(f.Conn(bus.TracingCollectorScope.Role, nil)).KeyValue(f.Ctx, bus.BucketBudget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := budget.Put(f.Ctx, contention.BudgetKey(evidence["trace_id"].(string)), []byte(`{"cost":1.25,"reopens":2}`)); err != nil {
+		t.Fatal(err)
+	}
 
 	// A round without an answer is reopened.
 	f.terminal(bus.TypeFailed, q.Subject, gateTopic, map[string]any{"failure_reason": "the session closed", "failure_code": "unanswered"})
@@ -129,6 +141,9 @@ func TestGate(t *testing.T) {
 	q2 := await(t, queries, 5*time.Second)
 	if dataOf(t, q2)["details"].(map[string]any)["digest"] == details["digest"] {
 		t.Error("two different requests have the same digest")
+	}
+	if cost := dataOf(t, q2)["evidence"].(map[string]any)["cost"]; cost != 1.25 {
+		t.Errorf("the trace's cost in the gate: %v", cost)
 	}
 	f.terminal(bus.TypeCompleted, q2.Subject, gateTopic, map[string]any{"decision": "approve"})
 	if err := waitCall(t, second); err != nil {

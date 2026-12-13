@@ -45,6 +45,14 @@
       "query_class": "pinned",
       "storage": "versioned"
     },
+    "budget_coverage_policy": {
+      "description": "What the Task Broker does with a TraceID no live coverage lease covers: fail_closed does not award its tasks, fail_open awards them without a spending ceiling (architecture §3.15.7).",
+      "type": "string",
+      "enum": ["fail_closed", "fail_open"],
+      "default": "fail_closed",
+      "query_class": "current",
+      "storage": "versioned"
+    },
     "network_admission": {
       "description": "The network's admission state, which the Task Broker reads before granting any assignment (architecture §3.18).",
       "type": "string",

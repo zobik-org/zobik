@@ -94,7 +94,7 @@ func newFixture(t *testing.T, admission string) *fixture {
 	if err := bus.EnsureStreams(ctx, f.console); err != nil {
 		t.Fatal(err)
 	}
-	if err := bus.EnsureBuckets(ctx, f.console, time.Hour); err != nil {
+	if err := bus.EnsureBuckets(ctx, f.console, bus.TestLifetimes); err != nil {
 		t.Fatal(err)
 	}
 	if err := globalconfig.WriteV0(ctx, f.console, globalconfig.Record{

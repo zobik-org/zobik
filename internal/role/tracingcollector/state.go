@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/contention"
 )
 
 // fact is what the role keeps of an observed event: the fields the spans are
@@ -89,6 +90,10 @@ type trace struct {
 	Exported map[string]bool `json:"exported,omitempty"`
 	// Last is when the role applied the trace's last event.
 	Last time.Time `json:"last"`
+	// Base is what the Contention Registry held for the trace when the role
+	// started keeping it: what was accumulated before its events reached this
+	// volume (implementation §1.2.10).
+	Base contention.Budget `json:"base"`
 }
 
 // add keeps f, unless the trace already has it: a redelivery.

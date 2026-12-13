@@ -83,7 +83,7 @@ func newProvisionFixture(t *testing.T, ctx context.Context) *provisionFixture {
 	if err := bus.EnsureStreams(ctx, f.js); err != nil {
 		t.Fatal(err)
 	}
-	if err := bus.EnsureBuckets(ctx, f.js, time.Hour); err != nil {
+	if err := bus.EnsureBuckets(ctx, f.js, bus.TestLifetimes); err != nil {
 		t.Fatal(err)
 	}
 	schema, err := configschema.Load()

@@ -15,6 +15,7 @@ import (
 	"zobik.org/zobik/internal/role/networkmonitor"
 	"zobik.org/zobik/internal/role/spawner"
 	"zobik.org/zobik/internal/role/taskbroker"
+	"zobik.org/zobik/internal/role/tracingcollector"
 	"zobik.org/zobik/internal/sidecar"
 )
 
@@ -27,6 +28,7 @@ var Fragments = [][]byte{
 	channel.ConfigSchema,
 	spawner.ConfigSchema,
 	networkmonitor.ConfigSchema,
+	tracingcollector.ConfigSchema,
 	sidecar.ConfigSchema,
 }
 
