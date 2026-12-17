@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 go build -tags "$TAGS" -trimpath -o /zobik ./cmd/zobik
 # Trivy, which only the scanner role invokes (implementation §1.2.19): the
 # release's binary, pinned by the digest of its official image. Its version is
 # scanner.TrivyVersion.
-FROM ghcr.io/aquasecurity/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb AS trivy
+FROM ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 AS trivy
 
 FROM scratch
 # The system CAs the https adapter trusts (implementation §1.2.12).
