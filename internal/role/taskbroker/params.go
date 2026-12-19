@@ -13,14 +13,15 @@ import (
 )
 
 // params are the current-class keys the Task Broker reads from the head
-// (architecture §2.3): the auction, the backoff, the lease, the pause and the
-// bucket's lifetime.
+// (architecture §2.3): the auction, the backoff, the lease, the pause, the
+// coverage policy and the bucket's lifetime.
 type params struct {
 	auctionTimeout   time.Duration
 	backoffBase      time.Duration
 	backoffMax       time.Duration
 	leaseTTL         time.Duration
 	networkAdmission string
+	coveragePolicy   string
 	retentionGrace   time.Duration
 }
 
@@ -39,8 +40,13 @@ func readParams(v globalconfig.Values) (*params, error) {
 		}
 		*dst = time.Duration(ms) * time.Millisecond
 	}
-	if err := json.Unmarshal(v["network_admission"], &p.networkAdmission); err != nil {
-		return nil, fmt.Errorf("network_admission: %w", err)
+	for key, dst := range map[string]*string{
+		"network_admission":      &p.networkAdmission,
+		"budget_coverage_policy": &p.coveragePolicy,
+	} {
+		if err := json.Unmarshal(v[key], dst); err != nil {
+			return nil, fmt.Errorf("%s: %w", key, err)
+		}
 	}
 	return p, nil
 }

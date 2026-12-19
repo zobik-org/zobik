@@ -83,6 +83,7 @@ func newEntryFixture(t *testing.T, space bool) *entryFixture {
 	n.Start("config", func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		return config.Run(ctx, rt, nc, config.Options{ContextAddr: n.ContextAddr})
 	})
+	n.Cover()
 	n.Start("task_broker", taskbroker.Run)
 	id := n.ID("channel_user")
 	f := &entryFixture{

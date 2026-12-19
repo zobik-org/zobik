@@ -20,7 +20,9 @@ import (
 func BudgetKey(traceID string) string      { return "budget." + traceID }
 func BudgetLimitKey(traceID string) string { return "budget_limit." + traceID }
 func FreezeKey(traceID string) string      { return "freeze.trace." + traceID }
-func CoverageKey(r Range) string           { return "coverage." + r.From }
+func CoverageKey(r Range) string           { return coveragePrefix + r.From }
+
+const coveragePrefix = "coverage."
 
 // Budget is the value of budget:<TraceID>: what a trace has accumulated
 // (architecture §3.15.1). It never decreases.
@@ -87,6 +89,53 @@ func (r Range) Covers(traceID string) bool {
 		return from <= p && p <= to
 	}
 	return p >= from || p <= to
+}
+
+// Frozen says whether the trace carries the freeze mark; the Task Broker reads
+// its presence only (architecture §3.15.2, §3.15.3).
+func Frozen(ctx context.Context, kv jetstream.KeyValue, traceID string) (bool, error) {
+	_, err := kv.Get(ctx, FreezeKey(traceID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Leases reads the ranges of the live coverage leases (architecture §3.15.7):
+// the bucket's lifetime removes a lease that is not renewed. A value that does
+// not decode covers nothing, so it is left out.
+func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
+	w, err := kv.WatchFiltered(ctx, []string{coveragePrefix + "*"}, jetstream.IgnoreDeletes())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = w.Stop() }()
+	var ranges []Range
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case e, ok := <-w.Updates():
+			// The watch delivers the current values and then a nil entry.
+			if !ok || e == nil {
+				return ranges, nil
+			}
+			var r Range
+			if err := json.Unmarshal(e.Value(), &r); err == nil {
+				ranges = append(ranges, r)
+			}
+		}
+	}
+}
+
+// Covered says whether any of the ranges covers the TraceID.
+func Covered(ranges []Range, traceID string) bool {
+	for _, r := range ranges {
+		if r.Covers(traceID) {
+			return true
+		}
+	}
+	return false
 }
 
 func parse(s string) (uint64, error) {

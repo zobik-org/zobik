@@ -146,6 +146,7 @@ func newFixture(t *testing.T, o options) *fixture {
 		o.version = "1.0"
 	}
 	if o.broker {
+		n.Cover()
 		n.Start("task_broker", taskbroker.Run)
 	}
 	st := n.MintNode(o.cap, o.version)

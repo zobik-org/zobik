@@ -428,6 +428,7 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 	if monitor != nil {
 		f.monitor = monitor
 		monitor.start(n)
+		n.Cover()
 		n.Start("task_broker", taskbroker.Run)
 		return f
 	}
@@ -462,6 +463,7 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 			ContextAddr: n.ContextAddr,
 		})
 	})
+	n.Cover()
 	n.Start("task_broker", taskbroker.Run)
 	return f
 }

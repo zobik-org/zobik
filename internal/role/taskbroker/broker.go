@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/embedding"
 	"zobik.org/zobik/internal/signing"
 )
@@ -42,6 +43,10 @@ type broker struct {
 	pinned *pinned
 	sign   signer
 	params atomic.Pointer[params]
+	// contention is the Contention Registry's bucket, and leases the coverage
+	// leases last listed from it, nil while unread (implementation §1.2.7).
+	contention jetstream.KeyValue
+	leases     atomic.Pointer[[]contention.Range]
 	// since is when this instance took the range: a lease it rearms lasts at
 	// least one task_lease_ttl from then (implementation §1.2.7).
 	since time.Time
@@ -50,9 +55,9 @@ type broker struct {
 	workers map[string]*worker
 }
 
-func newBroker(ctx context.Context, id, root string, js jetstream.JetStream, kv jetstream.KeyValue, sign signer, p *params) *broker {
+func newBroker(ctx context.Context, id, root string, js jetstream.JetStream, kv, registry jetstream.KeyValue, sign signer, p *params) *broker {
 	b := &broker{
-		ctx: ctx, id: id, js: js, tasks: store{kv}, creds: newCredentials(root),
+		ctx: ctx, id: id, js: js, tasks: store{kv}, contention: registry, creds: newCredentials(root),
 		pinned: &pinned{js: js, by: map[string]int{}}, sign: sign,
 		since: time.Now(), workers: map[string]*worker{},
 	}
@@ -233,9 +238,11 @@ func (w *worker) closeAuction(ctx context.Context, taskID string) {
 		return
 	}
 	p := w.b.params.Load()
-	// A paused network grants nothing and emits no event: the task stays
-	// UNASSIGNED and is re-announced with backoff (architecture §3.15.3, §3.18).
-	if !admits(p.networkAdmission, w.topic) {
+	// A brake grants nothing and emits no event: the task stays UNASSIGNED and
+	// is re-announced with backoff (architecture §3.15.3, §3.18). The brakes are
+	// evaluated together, the pause first because it reads nothing.
+	if !admits(p.networkAdmission, w.topic) ||
+		w.b.contained(ctx, p.coveragePolicy, w.topic, bus.TraceID(t.Announcement.TraceParent)) {
 		w.scheduleAnnouncement(t, taskID)
 		return
 	}
