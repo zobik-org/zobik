@@ -175,8 +175,12 @@ func (f *fixture) uncover(r contention.Range) {
 	if err := f.registry.Delete(f.ctx, contention.CoverageKey(r)); err != nil {
 		f.t.Fatal(err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(leaseRead)
 }
+
+// leaseRead outlasts the Task Broker's next read of the leases, which it
+// repeats every second.
+const leaseRead = 2500 * time.Millisecond
 
 // freeze writes the freeze mark of the harness's trace, and thaw clears it.
 func (f *fixture) freeze() {
@@ -615,7 +619,11 @@ func TestFrozen(t *testing.T) {
 func (f *fixture) held(announced chan *nats.Msg, requester, worker *node, topic string) string {
 	f.t.Helper()
 	taskID, _ := requester.announce(topic, map[string]any{"task_embedding": unit(1), "model_id": "m1"})
-	<-announced
+	select {
+	case <-announced:
+	case <-time.After(3 * time.Second):
+		f.t.Fatal("the task was not announced")
+	}
 	worker.propose(topic, taskID, nil)
 	if e := worker.receive(time.Second); e != nil {
 		f.t.Errorf("a held task was answered: %+v", e)
@@ -697,7 +705,7 @@ func TestCoverage(t *testing.T) {
 		taskID := f.held(announced, requester, worker, "echo")
 		f.exemptAwarded(requester)
 		f.cover(contention.WholeRing)
-		time.Sleep(1500 * time.Millisecond) // the Task Broker's next read of the leases
+		time.Sleep(leaseRead)
 		awarded(t, announced, worker, "echo", taskID, "with the coverage back")
 	})
 	t.Run("fail_open", func(t *testing.T) {

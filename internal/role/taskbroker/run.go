@@ -165,10 +165,12 @@ func (b *broker) followConfig(ctx context.Context, l *role.Loop) error {
 				b.params.Store(p)
 			}
 		}
+		cancel()
 		if err != nil {
 			log.Printf("task_broker: reading the Global Configuration: %v", err)
 		}
-		if err := b.readLeases(opCtx); err != nil {
+		leaseCtx, cancel := context.WithTimeout(ctx, opTimeout)
+		if err := b.readLeases(leaseCtx); err != nil {
 			log.Printf("task_broker: reading the coverage leases: %v", err)
 		}
 		cancel()
