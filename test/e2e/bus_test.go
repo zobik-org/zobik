@@ -51,6 +51,8 @@ type network struct {
 	name, home, bin string
 	dir             string // the network's directory in home
 	root            string // the repository, where images are built from
+	// kept is set once a failed test has saved its containers' logs.
+	kept sync.Once
 }
 
 func newNetwork(t *testing.T, ctx context.Context) *network {
@@ -161,6 +163,7 @@ func (z *network) startWith(t *testing.T, ctx context.Context, stdin string, arg
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
+			z.keepLogs(t)
 			c.Process.Signal(syscall.SIGINT)
 			c.Wait()
 		})
@@ -197,15 +200,8 @@ func waitWithin(t *testing.T, lines <-chan string, re *regexp.Regexp, within tim
 // and the tenant init created for it. A failed test leaves first the logs of
 // those containers.
 func (z *network) remove(t *testing.T) {
-	tenant, tenantErr := os.ReadFile(filepath.Join(z.dir, "tenant"))
-	if t.Failed() {
-		labels := []string{"label=org.zobik.network=" + z.name}
-		if tenantErr == nil {
-			labels = append(labels, "label=org.zobik.tenant="+string(tenant))
-		}
-		saveLogs(t, labels)
-	}
-	if tenantErr == nil {
+	z.keepLogs(t)
+	if tenant, err := os.ReadFile(filepath.Join(z.dir, "tenant")); err == nil {
 		removeLabeled("label=org.zobik.tenant=" + string(tenant))
 		// The images the engine pulled through the link.
 		if port, err := os.ReadFile(filepath.Join(z.home, "tenants", string(tenant), "ports", "registry")); err == nil {
@@ -220,31 +216,47 @@ func (z *network) remove(t *testing.T) {
 }
 
 // logsDir names the directory a failed test leaves its containers' logs in,
-// one directory per test; without it, the logs are not kept.
+// one directory per test and network; without it, the logs are not kept.
 const logsDir = "ZOBIK_E2E_LOGS"
 
-// saveLogs writes the log of each container that carries one of labels, with
-// the engine's timestamps, to <ZOBIK_E2E_LOGS>/<test>/<container>.log.
-func saveLogs(t *testing.T, labels []string) {
+// keepLogs writes, once a test has failed, the log of each container of the
+// network and of its tenant, with the engine's timestamps, to
+// <ZOBIK_E2E_LOGS>/<test>-<network>/<container>.log. Every cleanup that
+// removes a container calls it first, so the first of them to run keeps them all.
+func (z *network) keepLogs(t *testing.T) {
 	root := os.Getenv(logsDir)
-	if root == "" {
+	if root == "" || !t.Failed() {
 		return
 	}
-	dir := filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Logf("keeping the logs: %v", err)
-		return
-	}
-	for _, label := range labels {
-		names, _ := exec.Command("docker", "ps", "-a", "--format", "{{.Names}}", "--filter", label).Output()
-		for _, name := range strings.Fields(string(names)) {
-			out, _ := exec.Command("docker", "logs", "-t", name).CombinedOutput()
+	z.kept.Do(func() {
+		labels := []string{"label=org.zobik.network=" + z.name}
+		if tenant, err := os.ReadFile(filepath.Join(z.dir, "tenant")); err == nil {
+			labels = append(labels, "label=org.zobik.tenant="+string(tenant))
+		}
+		names := map[string]bool{}
+		for _, label := range labels {
+			out, _ := exec.Command("docker", "ps", "-a", "--format", "{{.Names}}", "--filter", label).Output()
+			for _, name := range strings.Fields(string(out)) {
+				names[name] = true
+			}
+		}
+		dir := filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+"-"+z.name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Logf("keeping the logs: %v", err)
+			return
+		}
+		for name := range names {
+			out, err := exec.Command("docker", "logs", "-t", name).CombinedOutput()
+			if err != nil {
+				out = append(out, "\nzobik e2e: docker logs failed: "+err.Error()+"\n"...)
+				t.Logf("keeping the log of %s: %v", name, err)
+			}
 			if err := os.WriteFile(filepath.Join(dir, name+".log"), out, 0o644); err != nil {
 				t.Logf("keeping the log of %s: %v", name, err)
 			}
 		}
-	}
-	t.Logf("the containers' logs are in %s", dir)
+		t.Logf("the containers' logs are in %s", dir)
+	})
 }
 
 // removeLabeled removes the containers that carry label with their anonymous
