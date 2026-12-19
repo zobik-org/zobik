@@ -194,9 +194,18 @@ func waitWithin(t *testing.T, lines <-chan string, re *regexp.Regexp, within tim
 }
 
 // remove takes down what the test brought up, found by the network's label,
-// and the tenant init created for it.
+// and the tenant init created for it. A failed test leaves first the logs of
+// those containers.
 func (z *network) remove(t *testing.T) {
-	if tenant, err := os.ReadFile(filepath.Join(z.dir, "tenant")); err == nil {
+	tenant, tenantErr := os.ReadFile(filepath.Join(z.dir, "tenant"))
+	if t.Failed() {
+		labels := []string{"label=org.zobik.network=" + z.name}
+		if tenantErr == nil {
+			labels = append(labels, "label=org.zobik.tenant="+string(tenant))
+		}
+		saveLogs(t, labels)
+	}
+	if tenantErr == nil {
 		removeLabeled("label=org.zobik.tenant=" + string(tenant))
 		// The images the engine pulled through the link.
 		if port, err := os.ReadFile(filepath.Join(z.home, "tenants", string(tenant), "ports", "registry")); err == nil {
@@ -208,6 +217,34 @@ func (z *network) remove(t *testing.T) {
 	}
 	removeLabeled("label=org.zobik.network=" + z.name)
 	exec.Command("docker", "network", "rm", "zobik-"+z.name).Run()
+}
+
+// logsDir names the directory a failed test leaves its containers' logs in,
+// one directory per test; without it, the logs are not kept.
+const logsDir = "ZOBIK_E2E_LOGS"
+
+// saveLogs writes the log of each container that carries one of labels, with
+// the engine's timestamps, to <ZOBIK_E2E_LOGS>/<test>/<container>.log.
+func saveLogs(t *testing.T, labels []string) {
+	root := os.Getenv(logsDir)
+	if root == "" {
+		return
+	}
+	dir := filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_"))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Logf("keeping the logs: %v", err)
+		return
+	}
+	for _, label := range labels {
+		names, _ := exec.Command("docker", "ps", "-a", "--format", "{{.Names}}", "--filter", label).Output()
+		for _, name := range strings.Fields(string(names)) {
+			out, _ := exec.Command("docker", "logs", "-t", name).CombinedOutput()
+			if err := os.WriteFile(filepath.Join(dir, name+".log"), out, 0o644); err != nil {
+				t.Logf("keeping the log of %s: %v", name, err)
+			}
+		}
+	}
+	t.Logf("the containers' logs are in %s", dir)
 }
 
 // removeLabeled removes the containers that carry label with their anonymous
