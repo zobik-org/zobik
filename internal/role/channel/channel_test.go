@@ -50,6 +50,7 @@ func newFixture(t *testing.T) *fixture {
 	n.Start("config", func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		return config.Run(ctx, rt, nc, config.Options{ContextAddr: n.ContextAddr})
 	})
+	n.Cover()
 	n.Start("task_broker", taskbroker.Run)
 	n.Start("channel_operator", func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		return channel.Run(ctx, rt, nc, channel.Options{Audience: channel.AudienceOperator, Listen: addr, ContextAddr: n.ContextAddr})

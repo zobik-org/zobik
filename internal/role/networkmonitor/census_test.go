@@ -47,6 +47,7 @@ func newFixture(t *testing.T) *fixture {
 			ContextAddr: n.ContextAddr,
 		})
 	})
+	n.Cover()
 	n.Start("task_broker", taskbroker.Run)
 	return f
 }

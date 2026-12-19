@@ -99,6 +99,7 @@ func TestRolePublishPermissions(t *testing.T) {
 	tb.publishes(t, tap, "task.announced.echo")
 	tb.denied(t, "prop."+tb.id+".echo")
 	tb.denied(t, "task.completed.UNODE.echo")
+	tb.denied(t, "$KV."+BucketContention+".freeze.trace.T1")
 
 	ch := connectRole(t, s, a, ChannelScope.Role)
 	ch.publishes(t, tap, "task.announced.config_change")

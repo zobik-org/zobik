@@ -23,6 +23,7 @@ import (
 
 	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/configschema"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/deploy"
 	"zobik.org/zobik/internal/globalconfig"
 	"zobik.org/zobik/internal/role"
@@ -210,6 +211,34 @@ func (n *Net) StartStoppable(unit string, body role.Body) (*role.Runtime, func()
 		}
 	}
 	return rt, end
+}
+
+// Cover writes the Tracing Collector's coverage lease over the whole ring and
+// renews it until the test ends, so that the Task Broker admits under
+// fail_closed in a test that does not run the Tracing Collector (architecture
+// §3.15.7, implementation §1.2.10).
+func (n *Net) Cover() {
+	n.T.Helper()
+	kv, err := n.JetStream(n.Conn(bus.TracingCollectorScope.Role, nil)).KeyValue(n.Ctx, bus.BucketContention)
+	if err != nil {
+		n.T.Fatal(err)
+	}
+	value, _ := json.Marshal(contention.WholeRing)
+	if _, err := kv.Put(n.Ctx, contention.CoverageKey(contention.WholeRing), value); err != nil {
+		n.T.Fatal(err)
+	}
+	go func() {
+		t := time.NewTicker(bus.TestLifetimes.Contention / 3)
+		defer t.Stop()
+		for {
+			select {
+			case <-n.Ctx.Done():
+				return
+			case <-t.C:
+				_, _ = kv.Put(n.Ctx, contention.CoverageKey(contention.WholeRing), value)
+			}
+		}
+	}()
 }
 
 // MintNode does what the act of provisioning does for a node's identity

@@ -77,17 +77,8 @@ var (
 	}
 
 	// ratesRead reads and watches the rates bucket without writing it
-	// (implementation §1.2.1, §8.5): a watch is an ordered consumer, with its
-	// flow control.
-	ratesRead = []string{
-		"$JS.API.STREAM.INFO.KV_" + BucketRates,
-		"$JS.API.DIRECT.GET.KV_" + BucketRates + ".>",
-		"$JS.API.CONSUMER.CREATE.KV_" + BucketRates,
-		"$JS.API.CONSUMER.CREATE.KV_" + BucketRates + ".>",
-		"$JS.API.CONSUMER.INFO.KV_" + BucketRates + ".>",
-		"$JS.API.CONSUMER.DELETE.KV_" + BucketRates + ".>",
-		"$JS.FC.KV_" + BucketRates + ".>",
-	}
+	// (implementation §1.2.1, §8.5).
+	ratesRead = kvRead(BucketRates)
 
 	// participant is what a node publishes in the CNP cycle: its proposals and
 	// renewals under its own identity, and the terminal events of any destination
@@ -120,12 +111,12 @@ var ConfigScope = Scope{
 }
 
 // TaskBrokerScope is the Task Broker's: it re-announces, awards and rejects,
-// receives the renewals on NATS core and keeps its state in its bucket
-// (implementation §1.2.1, §1.2.7). It is the only one that publishes
-// task.assigned and task.rejected.
+// receives the renewals on NATS core, keeps its state in its bucket and reads
+// the contention bucket without writing it (implementation §1.2.1, §1.2.7). It
+// is the only one that publishes task.assigned and task.rejected.
 var TaskBrokerScope = Scope{
 	Role: "task_broker",
-	Publish: join(consumerPub, configRead, []string{
+	Publish: join(consumerPub, configRead, kvRead(BucketContention), []string{
 		"task.announced.>",
 		"task.assigned.*",
 		"task.rejected.*",
@@ -183,6 +174,20 @@ var TracingCollectorScope = Scope{
 	Publish: join(consumerPub, configRead, participant,
 		kvWrite(BucketContention), kvWrite(BucketBudget)),
 	Subscribe: inboxSub,
+}
+
+// kvRead reads and watches a bucket without writing it: a watch is an ordered
+// consumer, with its flow control.
+func kvRead(bucket string) []string {
+	return []string{
+		"$JS.API.STREAM.INFO.KV_" + bucket,
+		"$JS.API.DIRECT.GET.KV_" + bucket + ".>",
+		"$JS.API.CONSUMER.CREATE.KV_" + bucket,
+		"$JS.API.CONSUMER.CREATE.KV_" + bucket + ".>",
+		"$JS.API.CONSUMER.INFO.KV_" + bucket + ".>",
+		"$JS.API.CONSUMER.DELETE.KV_" + bucket + ".>",
+		"$JS.FC.KV_" + bucket + ".>",
+	}
 }
 
 // kvWrite reads, writes and lists a bucket and updates its stream's lifetime.

@@ -41,9 +41,12 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 	if err != nil {
 		return err
 	}
-	var kv jetstream.KeyValue
+	var kv, registry jetstream.KeyValue
 	if err := role.Retry(ctx, l, opTimeout, func(ctx context.Context) error {
 		if kv, err = js.KeyValue(ctx, bus.BucketTasks); err != nil {
+			return err
+		}
+		if registry, err = js.KeyValue(ctx, bus.BucketContention); err != nil {
 			return err
 		}
 		return bus.FollowLifetime(ctx, js, bus.BucketTasks, p.retentionGrace)
@@ -51,13 +54,17 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		return err
 	}
 	sign := func(typ signing.Type, claims any) (string, error) { return rt.Sign(typ, claims, rt.Certificate) }
-	b := newBroker(ctx, rt.ID, rt.Root, js, kv, sign, p)
+	b := newBroker(ctx, rt.ID, rt.Root, js, kv, registry, sign, p)
 	return b.serve(ctx, rt, l, nc, announcements, proposals)
 }
 
 // serve resumes the range before taking anything new: an instance does not
-// serve a range until it can read that range's state (architecture §3.19).
+// serve a range until it can read that range's state (architecture §3.19), nor
+// until it has read the coverage leases once (implementation §1.2.7).
 func (b *broker) serve(ctx context.Context, rt *role.Runtime, l *role.Loop, nc *nats.Conn, announcements, proposals jetstream.Consumer) error {
+	if err := role.Retry(ctx, l, opTimeout, b.readLeases); err != nil {
+		return err
+	}
 	if err := role.Retry(ctx, l, time.Minute, b.resumeAll); err != nil {
 		return err
 	}
@@ -131,10 +138,10 @@ func (b *broker) resumeAll(ctx context.Context) error {
 	return nil
 }
 
-// followConfig reads the head every second: the Task Broker consults the
-// current configuration in its own cycle, and nobody notifies it of a change
-// (architecture §3.15.3, §3.18). It also keeps the bucket's lifetime on
-// context_retention_grace (implementation §1.2.7).
+// followConfig reads the head and the coverage leases every second: the Task
+// Broker consults the current configuration in its own cycle, and nobody
+// notifies it of a change (architecture §3.15.3, §3.18). It also keeps the
+// bucket's lifetime on context_retention_grace (implementation §1.2.7).
 func (b *broker) followConfig(ctx context.Context, l *role.Loop) error {
 	t := time.NewTicker(time.Second)
 	defer t.Stop()
@@ -158,9 +165,12 @@ func (b *broker) followConfig(ctx context.Context, l *role.Loop) error {
 				b.params.Store(p)
 			}
 		}
-		cancel()
 		if err != nil {
 			log.Printf("task_broker: reading the Global Configuration: %v", err)
 		}
+		if err := b.readLeases(opCtx); err != nil {
+			log.Printf("task_broker: reading the coverage leases: %v", err)
+		}
+		cancel()
 	}
 }
