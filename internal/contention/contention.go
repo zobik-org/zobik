@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -19,7 +21,7 @@ import (
 // The keys, with the specification's colons as dots (implementation §1.2.10).
 func BudgetKey(traceID string) string      { return "budget." + traceID }
 func BudgetLimitKey(traceID string) string { return "budget_limit." + traceID }
-func FreezeKey(traceID string) string      { return "freeze.trace." + traceID }
+func FreezeKey(traceID string) string      { return FreezePrefix + traceID }
 func CoverageKey(r Range) string           { return coveragePrefix + r.From }
 
 const coveragePrefix = "coverage."
@@ -91,8 +93,81 @@ func (r Range) Covers(traceID string) bool {
 	return p >= from || p <= to
 }
 
-// Frozen says whether the trace carries the freeze mark; the Task Broker reads
-// its presence only (architecture §3.15.2, §3.15.3).
+// FreezePrefix is the prefix of every freeze:trace:<TraceID> key.
+const FreezePrefix = "freeze.trace."
+
+// TraceOfFreeze is the TraceID a freeze key names, or "" if it is not one.
+func TraceOfFreeze(key string) string {
+	if !strings.HasPrefix(key, FreezePrefix) {
+		return ""
+	}
+	return strings.TrimPrefix(key, FreezePrefix)
+}
+
+// Freeze is the value of freeze:trace:<TraceID>: the open question that holds
+// the trace frozen (architecture §3.15.2). TaskID is its last attempt's, the
+// only one whose answer is applied; Attempts, PreviousAttempt and FinalRound
+// are that attempt's place in its lineage (architecture §3.5.2). Announced records that the
+// attempt's announcement went out: a write that is not announced yet is
+// announced again by whoever finds it.
+type Freeze struct {
+	TaskID           string    `json:"task_id"`
+	ThresholdCrossed string    `json:"threshold_crossed"`
+	Since            time.Time `json:"since"`
+	Attempts         int       `json:"attempts"`
+	PreviousAttempt  string    `json:"previous_attempt,omitempty"`
+	FinalRound       bool      `json:"final_round,omitempty"`
+	Announced        bool      `json:"announced,omitempty"`
+}
+
+// ReadFreeze reads a trace's freeze and the revision it was read at; a trace
+// without one returns nil and revision 0.
+func ReadFreeze(ctx context.Context, kv jetstream.KeyValue, traceID string) (*Freeze, uint64, error) {
+	e, err := kv.Get(ctx, FreezeKey(traceID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var f Freeze
+	if err := json.Unmarshal(e.Value(), &f); err != nil {
+		return nil, 0, fmt.Errorf("contention: %s: %w", e.Key(), err)
+	}
+	return &f, e.Revision(), nil
+}
+
+// Limit is the value of budget_limit:<TraceID>: the trace's effective limit
+// once a human decision raised it, and the extensions it received
+// (architecture §3.15.2, §3.15.6). Decided is the TaskID of the query whose
+// continue wrote it, so the same answer applied again does not extend twice.
+type Limit struct {
+	Cost              float64 `json:"cost"`
+	Reopens           int64   `json:"reopens"`
+	ExtensionsGranted int     `json:"extensions_granted"`
+	Decided           string  `json:"decided,omitempty"`
+}
+
+// ReadLimit reads a trace's extended limit and the revision it was read at; a
+// trace without one returns nil and revision 0.
+func ReadLimit(ctx context.Context, kv jetstream.KeyValue, traceID string) (*Limit, uint64, error) {
+	e, err := kv.Get(ctx, BudgetLimitKey(traceID))
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var l Limit
+	if err := json.Unmarshal(e.Value(), &l); err != nil {
+		return nil, 0, fmt.Errorf("contention: %s: %w", e.Key(), err)
+	}
+	return &l, e.Revision(), nil
+}
+
+// Frozen says whether the trace carries the freeze mark; the Task Broker and
+// the channel that holds the trace's delivery read its presence only
+// (architecture §3.15.2, §3.15.3).
 func Frozen(ctx context.Context, kv jetstream.KeyValue, traceID string) (bool, error) {
 	_, err := kv.Get(ctx, FreezeKey(traceID))
 	if errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -124,6 +199,36 @@ func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
 			if err := json.Unmarshal(e.Value(), &r); err == nil {
 				ranges = append(ranges, r)
 			}
+		}
+	}
+}
+
+// FreezeEntry is a freeze key as a listing reads it.
+type FreezeEntry struct {
+	TraceID  string
+	Value    []byte
+	Revision uint64
+}
+
+// Freezes lists the freeze keys the bucket holds: the frozen traces
+// (architecture §3.15.2).
+func Freezes(ctx context.Context, kv jetstream.KeyValue) ([]FreezeEntry, error) {
+	w, err := kv.WatchFiltered(ctx, []string{FreezePrefix + "*"}, jetstream.IgnoreDeletes())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = w.Stop() }()
+	var out []FreezeEntry
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case e, ok := <-w.Updates():
+			// The watch delivers the current values and then a nil entry.
+			if !ok || e == nil {
+				return out, nil
+			}
+			out = append(out, FreezeEntry{TraceID: TraceOfFreeze(e.Key()), Value: e.Value(), Revision: e.Revision()})
 		}
 	}
 }

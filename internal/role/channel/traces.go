@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/embedding"
 	"zobik.org/zobik/internal/signing"
 	contextv1 "zobik.org/zobik/proto/zobik/context/v1"
@@ -309,8 +310,76 @@ var deliveryOptions = map[string]struct {
 
 // deliver opens, from the root, the next attempt of the outcome's delivery on
 // hitl_contact_<origin_audience>, which is the channel's own audience
-// (architecture §3.5.4).
+// (architecture §3.5.4). While the trace is frozen it opens nothing: the
+// delivery waits for the mark to be absent (architecture §3.15.3).
 func (c *channel) deliver(ctx context.Context, r *root) error {
+	frozen, err := contention.Frozen(ctx, c.freezes, r.TraceID)
+	if err != nil || frozen {
+		if err != nil {
+			log.Printf("channel: reading the freeze of %s: %v", r.TraceID, err)
+		}
+		c.mu.Lock()
+		r.Held = true
+		err = c.roots.save(r)
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		c.hold(r)
+		return nil
+	}
+	return c.openDelivery(ctx, r)
+}
+
+// holdEvery is how often a held delivery reads the freeze mark: the mark can
+// also go by expiring, which leaves nothing a watch would see
+// (implementation §1.2.12).
+const holdEvery = time.Second
+
+// hold waits, once per root, for the trace's freeze mark to be absent, and then
+// opens the delivery's next attempt. A mark it could not read keeps holding it.
+func (c *channel) hold(r *root) {
+	c.mu.Lock()
+	if c.holding[r.TraceID] {
+		c.mu.Unlock()
+		return
+	}
+	c.holding[r.TraceID] = true
+	c.mu.Unlock()
+	log.Printf("channel: the delivery of %s waits for the trace to be unfrozen", r.TraceID)
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.holding, r.TraceID)
+			c.mu.Unlock()
+		}()
+		t := time.NewTicker(holdEvery)
+		defer t.Stop()
+		for {
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-t.C:
+			}
+			ctx, cancel := context.WithTimeout(c.ctx, opTimeout)
+			frozen, err := contention.Frozen(ctx, c.freezes, r.TraceID)
+			if err == nil && !frozen {
+				err = c.openDelivery(ctx, r)
+				if err == nil {
+					cancel()
+					return
+				}
+			}
+			cancel()
+			if err != nil {
+				log.Printf("channel: the held delivery of %s: %v", r.TraceID, err)
+			}
+		}
+	}()
+}
+
+// openDelivery publishes the delivery's next attempt.
+func (c *channel) openDelivery(ctx context.Context, r *root) error {
 	out := r.Outcome
 	var od map[string]any
 	_ = json.Unmarshal(out.Data, &od) // a field of another type reads as absent
@@ -360,7 +429,7 @@ func (c *channel) deliver(ctx context.Context, r *root) error {
 	}
 	c.mu.Lock()
 	prev := r.Delivery
-	r.Delivery, r.Attempts, r.Options = e.Subject, r.Attempts+1, mode.options
+	r.Delivery, r.Attempts, r.Options, r.Held = e.Subject, r.Attempts+1, mode.options, false
 	err = c.roots.save(r)
 	if err == nil {
 		delete(c.byDelivery, prev)

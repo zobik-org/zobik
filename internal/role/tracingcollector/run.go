@@ -73,7 +73,10 @@ type collector struct {
 	leaseTTL atomic.Int64
 
 	// The half that enforces the budget (architecture §3.15.2).
-	budgets *budgets
+	js         jetstream.JetStream
+	contention jetstream.KeyValue
+	budgets    *budgets
+	pinned     pinned
 	// renewed is when each trace's budget keys were last both rewritten.
 	renewed map[string]time.Time
 	// grace is context_retention_grace as of the last head read, in nanoseconds.
@@ -134,7 +137,8 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	c := &collector{
 		store: store, backend: o.Backend, res: res, traces: loaded, read: map[string]time.Time{},
 		id: rt.ID, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
-		budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
+		js: js, contention: contentionKV, budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
+		pinned: pinned{by: map[string]thresholds{}},
 	}
 	c.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
 	c.grace.Store(int64(head.Duration("context_retention_grace")))
@@ -238,8 +242,14 @@ func (c *collector) handle(ctx context.Context, m jetstream.Msg) {
 		m.Nak()
 		return
 	}
-	if err := c.countBudget(ctx, traceID, f); err != nil {
+	held, counted, err := c.countBudget(ctx, traceID, f)
+	if err != nil {
 		log.Printf("tracing_collector: counting %s in the budget of %s: %v", e.ID, traceID, err)
+		m.NakWithDelay(time.Second)
+		return
+	}
+	if err := c.contain(ctx, traceID, f, &e, m.Subject(), held, counted); err != nil {
+		log.Printf("tracing_collector: containing %s on %s: %v", traceID, e.ID, err)
 		m.NakWithDelay(time.Second)
 		return
 	}
