@@ -326,7 +326,13 @@ func unit(cos float64) string {
 // announce publishes a task.announced as a requester's Integration Sidecar does.
 func (n *node) announce(topic string, data map[string]any) (taskID, trace string) {
 	n.f.t.Helper()
-	taskID, trace = uuid.NewString(), traceID
+	return n.announceAs(topic, uuid.NewString(), data)
+}
+
+// announceAs announces the task taskID.
+func (n *node) announceAs(topic, taskID string, data map[string]any) (_, trace string) {
+	n.f.t.Helper()
+	trace = traceID
 	data["topic"] = topic
 	data["requester_identity"] = n.id
 	e, err := bus.NewEvent(bus.TypeAnnounced, n.id, taskID, data)
@@ -484,6 +490,33 @@ func TestAuction(t *testing.T) {
 	second.propose("echo", taskID, nil)
 	if e := second.receive(time.Second); e != nil {
 		t.Errorf("a late proposal was answered: %+v", e)
+	}
+}
+
+// A proposal that reaches the Task Broker before its announcement joins the
+// round the announcement opens, within auction_timeout (implementation §1.2.7).
+func TestEarlyProposal(t *testing.T) {
+	f := newFixture(t, "open")
+	requester := f.node(signing.Capability{}, false)
+	worker := f.node(signing.Capability{Topic: "echo", ModelID: "m1", CapabilityEmbedding: unit(0.9), SimilarityFloor: 0.6}, false)
+	data := func() map[string]any { return map[string]any{"task_embedding": unit(1), "model_id": "m1"} }
+
+	early := uuid.NewString()
+	worker.propose("echo", early, nil)
+	time.Sleep(100 * time.Millisecond) // the proposal is handled first
+	requester.announceAs("echo", early, data())
+	if e := worker.receive(3 * time.Second); e == nil || e.Type != bus.TypeAssigned || e.Subject != early {
+		t.Fatalf("the early proposal: %+v", e)
+	}
+	worker.complete(requester.id, "echo", early)
+
+	// One whose announcement takes longer than auction_timeout is dropped.
+	stale := uuid.NewString()
+	worker.propose("echo", stale, nil)
+	time.Sleep(time.Second)
+	requester.announceAs("echo", stale, data())
+	if e := worker.receive(time.Second); e != nil {
+		t.Errorf("a stale proposal was answered: %+v", e)
 	}
 }
 

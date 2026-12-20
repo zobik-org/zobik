@@ -305,6 +305,8 @@ Full consistency with the NATS substrate (rows 1, 5, 10): the state of §3.1 liv
 
 **It mints the scope token in the same act** (§3.14.3): a JWS (thesis 9, §9) with the `TraceID` it enables reading, the `TaskID` section it enables writing and the subject it is delivered to, signed with its Ed25519 key and verifiable by the Context Store against the root through the `task_broker` role certificate, which `zobik init` mints. It introduces no state or process: it is derived from the CAS the partition has just won and travels in the `task.assigned` it publishes anyway.
 
+**A proposal that arrives before its announcement waits for it for `auction_timeout`.** Announcements and proposals come through separate consumers (§1.2.1), so a node that proposes within a millisecond of the announcement—a channel on the delivery it opens itself (§3.5.4)—can reach the Task Broker first. The Task Broker keeps such a proposal, for a task it has neither a round nor a timer for, and adds it to the round the announcement opens when it creates the task. A re-announcement opens its round in the same step that publishes it, before any proposal on it can arrive. A kept proposal joins only that first round, and one whose announcement does not come within `auction_timeout` of its own arrival is dropped, as is a proposal outside a round (§3.1). A topic keeps a bounded number of them, so proposals on TaskIDs no announcement will name cost a bounded amount of memory.
+
 The consumers through which it receives announcements, proposals and closes belong to the substrate and are in §1.2.1.
 
 #### 1.2.8. Network Monitor—Go + NATS JetStream KV
