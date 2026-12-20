@@ -51,6 +51,8 @@ type network struct {
 	name, home, bin string
 	dir             string // the network's directory in home
 	root            string // the repository, where images are built from
+	// kept is set once a failed test has saved its containers' logs.
+	kept sync.Once
 }
 
 func newNetwork(t *testing.T, ctx context.Context) *network {
@@ -161,6 +163,7 @@ func (z *network) startWith(t *testing.T, ctx context.Context, stdin string, arg
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
+			z.keepLogs(t)
 			c.Process.Signal(syscall.SIGINT)
 			c.Wait()
 		})
@@ -194,8 +197,10 @@ func waitWithin(t *testing.T, lines <-chan string, re *regexp.Regexp, within tim
 }
 
 // remove takes down what the test brought up, found by the network's label,
-// and the tenant init created for it.
+// and the tenant init created for it. A failed test leaves first the logs of
+// those containers.
 func (z *network) remove(t *testing.T) {
+	z.keepLogs(t)
 	if tenant, err := os.ReadFile(filepath.Join(z.dir, "tenant")); err == nil {
 		removeLabeled("label=org.zobik.tenant=" + string(tenant))
 		// The images the engine pulled through the link.
@@ -208,6 +213,50 @@ func (z *network) remove(t *testing.T) {
 	}
 	removeLabeled("label=org.zobik.network=" + z.name)
 	exec.Command("docker", "network", "rm", "zobik-"+z.name).Run()
+}
+
+// logsDir names the directory a failed test leaves its containers' logs in,
+// one directory per test and network; without it, the logs are not kept.
+const logsDir = "ZOBIK_E2E_LOGS"
+
+// keepLogs writes, once a test has failed, the log of each container of the
+// network and of its tenant, with the engine's timestamps, to
+// <ZOBIK_E2E_LOGS>/<test>-<network>/<container>.log. Every cleanup that
+// removes a container calls it first, so the first of them to run keeps them all.
+func (z *network) keepLogs(t *testing.T) {
+	root := os.Getenv(logsDir)
+	if root == "" || !t.Failed() {
+		return
+	}
+	z.kept.Do(func() {
+		labels := []string{"label=org.zobik.network=" + z.name}
+		if tenant, err := os.ReadFile(filepath.Join(z.dir, "tenant")); err == nil {
+			labels = append(labels, "label=org.zobik.tenant="+string(tenant))
+		}
+		names := map[string]bool{}
+		for _, label := range labels {
+			out, _ := exec.Command("docker", "ps", "-a", "--format", "{{.Names}}", "--filter", label).Output()
+			for _, name := range strings.Fields(string(out)) {
+				names[name] = true
+			}
+		}
+		dir := filepath.Join(root, strings.ReplaceAll(t.Name(), "/", "_")+"-"+z.name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Logf("keeping the logs: %v", err)
+			return
+		}
+		for name := range names {
+			out, err := exec.Command("docker", "logs", "-t", name).CombinedOutput()
+			if err != nil {
+				out = append(out, "\nzobik e2e: docker logs failed: "+err.Error()+"\n"...)
+				t.Logf("keeping the log of %s: %v", name, err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, name+".log"), out, 0o644); err != nil {
+				t.Logf("keeping the log of %s: %v", name, err)
+			}
+		}
+		t.Logf("the containers' logs are in %s", dir)
+	})
 }
 
 // removeLabeled removes the containers that carry label with their anonymous
