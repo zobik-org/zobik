@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"zobik.org/zobik/internal/bus"
+	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/embedding"
 	"zobik.org/zobik/internal/signing"
 	contextv1 "zobik.org/zobik/proto/zobik/context/v1"
@@ -309,8 +310,83 @@ var deliveryOptions = map[string]struct {
 
 // deliver opens, from the root, the next attempt of the outcome's delivery on
 // hitl_contact_<origin_audience>, which is the channel's own audience
-// (architecture §3.5.4).
-func (c *channel) deliver(ctx context.Context, r *root) error {
+// (architecture §3.5.4). It goes through the hold, which opens it once the
+// trace's freeze mark is absent (architecture §3.15.3) and retries it until it
+// goes out; the root records the hold, so it survives a restart.
+func (c *channel) deliver(_ context.Context, r *root) error {
+	c.mu.Lock()
+	r.Held = true
+	err := c.roots.save(r)
+	c.mu.Unlock()
+	if err != nil {
+		// The hold runs all the same: what the save lost is only its survival
+		// across a restart.
+		log.Printf("channel: recording the delivery of %s: %v", r.TraceID, err)
+	}
+	c.hold(r)
+	return nil
+}
+
+// holdEvery is how often a held delivery reads the freeze mark: the mark can
+// also go by expiring, which leaves nothing a watch would see
+// (implementation §1.2.12).
+const holdEvery = time.Second
+
+// hold opens the delivery's next attempt once the trace's freeze mark is
+// absent, reading it now and then once every holdEvery, with one hold per root.
+// A mark it could not read keeps holding it, and a delivery that did not go
+// out is tried again.
+func (c *channel) hold(r *root) {
+	c.mu.Lock()
+	if c.holding[r.TraceID] {
+		c.mu.Unlock()
+		return
+	}
+	c.holding[r.TraceID] = true
+	c.mu.Unlock()
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.holding, r.TraceID)
+			c.mu.Unlock()
+		}()
+		t := time.NewTicker(holdEvery)
+		defer t.Stop()
+		waiting := false
+		for {
+			ctx, cancel := context.WithTimeout(c.ctx, opTimeout)
+			frozen, err := contention.Frozen(ctx, c.freezes, r.TraceID)
+			if err == nil && !frozen {
+				err = c.openDelivery(ctx, r)
+				if err == nil {
+					cancel()
+					return
+				}
+			}
+			cancel()
+			switch {
+			case err != nil:
+				log.Printf("channel: the delivery of %s: %v", r.TraceID, err)
+			case !waiting:
+				log.Printf("channel: the delivery of %s waits for the trace to be unfrozen", r.TraceID)
+				waiting = true
+			}
+			select {
+			case <-c.ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
+}
+
+// openDelivery publishes the delivery's next attempt. The attempt is recorded
+// in the root before it is published, and one that did not go out is published
+// again as it was, so a failed publish does not advance the rounds.
+func (c *channel) openDelivery(ctx context.Context, r *root) error {
+	if r.DeliveryPending != nil {
+		return c.publishDelivery(ctx, r)
+	}
 	out := r.Outcome
 	var od map[string]any
 	_ = json.Unmarshal(out.Data, &od) // a field of another type reads as absent
@@ -360,17 +436,37 @@ func (c *channel) deliver(ctx context.Context, r *root) error {
 	}
 	c.mu.Lock()
 	prev := r.Delivery
-	r.Delivery, r.Attempts, r.Options = e.Subject, r.Attempts+1, mode.options
+	r.Delivery, r.Attempts, r.Options, r.DeliveryPending = e.Subject, r.Attempts+1, mode.options, e
 	err = c.roots.save(r)
 	if err == nil {
 		delete(c.byDelivery, prev)
 		c.byDelivery[r.Delivery] = r.TraceID
+	} else {
+		r.Delivery, r.Attempts, r.DeliveryPending = prev, r.Attempts-1, nil
 	}
 	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	return bus.Publish(ctx, c.js, bus.SubjectAnnounced(c.topic), e)
+	return c.publishDelivery(ctx, r)
+}
+
+// publishDelivery publishes the attempt the root records as not sent, and
+// records that it went out.
+func (c *channel) publishDelivery(ctx context.Context, r *root) error {
+	if err := bus.Publish(ctx, c.js, bus.SubjectAnnounced(c.topic), r.DeliveryPending); err != nil {
+		return err
+	}
+	c.mu.Lock()
+	r.DeliveryPending, r.Held = nil, false
+	err := c.roots.save(r)
+	c.mu.Unlock()
+	if err != nil {
+		// Published: a restart that finds it recorded as not sent publishes
+		// the same event again, which the stream deduplicates.
+		log.Printf("channel: recording the delivery of %s as sent: %v", r.TraceID, err)
+	}
+	return nil
 }
 
 // delivered reads how the delivery closed: a reject reopens the entry

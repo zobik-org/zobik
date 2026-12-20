@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/hitl_contact.budget_exceeded.schema.json",
+  "description": "The query the Tracing Collector opens on hitl_contact_operator when a trace crosses its budget (architecture §3.15.2, §3.15.6).",
+  "type": "object",
+  "required": ["kind", "scope", "since", "options", "outcome_if_silent", "evidence", "details"],
+  "properties": {
+    "kind": {"description": "budget_exceeded.", "type": "string"},
+    "scope": {"description": "trace.", "type": "string"},
+    "since": {"description": "When the trace crossed the limit.", "type": "string", "format": "date-time"},
+    "options": {
+      "description": "continue, accept_partial and abandon.",
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "outcome_if_silent": {"description": "abandon.", "type": "string"},
+    "evidence": {
+      "type": "object",
+      "required": ["trace_id", "task_id", "limit_cost", "limit_reopens", "by_topic"],
+      "properties": {
+        "trace_id": {"description": "The frozen trace.", "type": "string"},
+        "task_id": {"description": "The entry subtask: the trace's root request (architecture §3.5.1).", "type": "string"},
+        "task_text": {"description": "The task_text of the entry subtask's announcement.", "type": "string"},
+        "limit_cost": {"description": "The cost limit the trace was held to: trace_budget_cost, or the one of budget_limit:<TraceID>, in cost_unit.", "type": "number"},
+        "limit_reopens": {"description": "The reopens limit the trace was held to: trace_budget_reopens, or the one of budget_limit:<TraceID>.", "type": "integer"},
+        "by_topic": {
+          "description": "The accumulated count broken down by the topic of the events that make it up (architecture §3.15.6).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["topic", "cost", "reopens"],
+            "properties": {
+              "topic": {"type": "string"},
+              "cost": {"description": "In cost_unit.", "type": "number"},
+              "reopens": {"type": "integer"}
+            }
+          }
+        },
+        "unattributed": {
+          "description": "The part of the accumulated count the Tracing Collector holds without its events: what another instance counted, or what there was when it started keeping the trace. Absent when it is zero.",
+          "type": "object",
+          "required": ["cost", "reopens"],
+          "properties": {
+            "cost": {"description": "In cost_unit.", "type": "number"},
+            "reopens": {"type": "integer"}
+          }
+        }
+      }
+    },
+    "details": {
+      "description": "The decision's data (architecture §3.15.6).",
+      "type": "object",
+      "required": ["cost", "reopens", "threshold_crossed", "extensions_granted"],
+      "properties": {
+        "cost": {"description": "The trace's accumulated cost, in cost_unit (architecture §3.15.1).", "type": "number"},
+        "reopens": {"description": "The trace's accumulated reopens (architecture §3.15.1).", "type": "integer"},
+        "threshold_crossed": {"description": "cost, reopens or both.", "type": "string"},
+        "extensions_granted": {"description": "The extensions the trace already received (architecture §3.15.6).", "type": "integer"}
+      }
+    }
+  }
+}

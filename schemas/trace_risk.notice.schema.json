@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/trace_risk.notice.schema.json",
+  "description": "The notice the Tracing Collector broadcasts on trace_risk when it freezes a trace, on the trace it froze: the subject is the TraceID (architecture §3.15.2, §3.15.3). The common fields are in data.schema.json.",
+  "type": "object",
+  "required": ["details"],
+  "properties": {
+    "details": {
+      "description": "The raw data of the query it opened, without a decision on top (architecture §3.15.2).",
+      "type": "object",
+      "required": ["task_id", "cost", "reopens", "threshold_crossed", "extensions_granted"],
+      "properties": {
+        "task_id": {"description": "The hitl_contact_operator query that holds the trace frozen.", "type": "string"},
+        "cost": {"description": "The trace's accumulated cost, in cost_unit (architecture §3.15.1).", "type": "number"},
+        "reopens": {"description": "The trace's accumulated reopens (architecture §3.15.1).", "type": "integer"},
+        "threshold_crossed": {"description": "cost, reopens or both.", "type": "string"},
+        "extensions_granted": {"description": "The extensions the trace already received (architecture §3.15.6).", "type": "integer"}
+      }
+    }
+  }
+}

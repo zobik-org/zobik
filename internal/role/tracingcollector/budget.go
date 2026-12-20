@@ -134,11 +134,12 @@ func (b *budgets) renew(ctx context.Context, traceID string, count contention.Bu
 }
 
 // countBudget writes the budget of the trace f belongs to after applying f,
-// and renews its keys one last time when f closes the root.
-func (c *collector) countBudget(ctx context.Context, traceID string, f fact) error {
+// and renews its keys one last time when f closes the root. It returns what
+// the registry holds after the write, and whether f moved the count.
+func (c *collector) countBudget(ctx context.Context, traceID string, f fact) (contention.Budget, bool, error) {
 	closesRoot := f.Task == traceID && outcomes[f.Type] != ""
 	if !f.counts() && !closesRoot {
-		return nil
+		return contention.Budget{}, false, nil
 	}
 	c.mu.Lock()
 	t := c.traces[traceID]
@@ -148,22 +149,22 @@ func (c *collector) countBudget(ctx context.Context, traceID string, f fact) err
 	}
 	c.mu.Unlock()
 	if t == nil {
-		return nil
+		return contention.Budget{}, false, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	if closesRoot {
 		held, err := c.budgets.renew(ctx, traceID, count)
 		if err != nil {
-			return err
+			return held, false, err
 		}
-		return c.reconcile(traceID, held, time.Now())
+		return held, false, c.reconcile(traceID, held, time.Now())
 	}
 	held, err := c.budgets.write(ctx, traceID, count, false)
 	if err != nil {
-		return err
+		return held, false, err
 	}
-	return c.reconcile(traceID, held, time.Time{})
+	return held, f.counts(), c.reconcile(traceID, held, time.Time{})
 }
 
 // reconcile takes into the trace's base what the registry holds beyond the
@@ -286,7 +287,7 @@ func (c *collector) cover(ctx context.Context, l *role.Loop, js jetstream.JetStr
 	for {
 		l.Mark()
 		if now := time.Now(); !now.Before(next) && c.caughtUp(since) {
-			ttl, err := c.renewLease(ctx, js, kv, value)
+			ttl, err := c.renew(ctx, js, kv, value)
 			if err != nil {
 				log.Printf("tracing_collector: renewing coverage: %v", err)
 				next = now.Add(time.Second)
@@ -300,6 +301,14 @@ func (c *collector) cover(ctx context.Context, l *role.Loop, js jetstream.JetStr
 		case <-t.C:
 		}
 	}
+}
+
+// renew renews the open questions and then the lease that declares them in
+// force (architecture §3.15.7). A question that fails to renew does not hold
+// the lease: the network keeps its coverage, and the question its expiry.
+func (c *collector) renew(ctx context.Context, js jetstream.JetStream, kv jetstream.KeyValue, value []byte) (time.Duration, error) {
+	c.renewFreezes(ctx)
+	return c.renewLease(ctx, js, kv, value)
 }
 
 func (c *collector) renewLease(ctx context.Context, js jetstream.JetStream, kv jetstream.KeyValue, value []byte) (time.Duration, error) {

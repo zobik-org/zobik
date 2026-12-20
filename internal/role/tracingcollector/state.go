@@ -41,6 +41,7 @@ type factData struct {
 	Topic              *string  `json:"topic,omitempty"`
 	TaskText           *string  `json:"task_text,omitempty"`
 	Workspace          *string  `json:"workspace,omitempty"`
+	OriginAudience     *string  `json:"origin_audience,omitempty"`
 	CurrentAttempts    *int64   `json:"current_attempts,omitempty"`
 	PreviousAttempt    *string  `json:"previous_attempt,omitempty"`
 	Similarity         *float64 `json:"similarity,omitempty"`
@@ -94,6 +95,11 @@ type trace struct {
 	// started keeping it: what was accumulated before its events reached this
 	// volume (implementation §1.2.10).
 	Base contention.Budget `json:"base"`
+	// Released is the entry subtask's attempt the role closed the trace on
+	// with accept_partial or abandon: it does not freeze the trace again
+	// while that attempt is the last of the entry's lineage (architecture
+	// §3.15.6). A reopen of the entry is new work, and the budget holds it.
+	Released string `json:"released,omitempty"`
 }
 
 // add keeps f, unless the trace already has it: a redelivery.

@@ -117,13 +117,23 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	}
 	defer func() { _ = closeSecrets() }()
 
+	// The freeze marks, on which the delivery of an outcome waits
+	// (implementation §1.2.12).
+	var freezes jetstream.KeyValue
+	if err := role.Retry(ctx, l, opTimeout, func(ctx context.Context) error {
+		freezes, err = js.KeyValue(ctx, bus.BucketContention)
+		return err
+	}); err != nil {
+		return err
+	}
+
 	topic := signing.HITLPrefix + o.Audience
 	c := &channel{
 		rt: rt, js: js, audience: o.Audience, topic: topic,
 		claimant: claim.New(rt.ID, rt.Credential, js, nc, topic),
 		context:  contextv1.NewContextStoreClient(conn),
 		egress:   &egress.Executor{HTTP: egress.HTTPClient(nil), Credential: secretsClient.Resolve, Rates: egress.WatchRates(ctx, js).Table},
-		roots:    store, open: open, closed: closed,
+		roots:    store, open: open, closed: closed, freezes: freezes, holding: map[string]bool{},
 		byEntry: map[string]string{}, byDelivery: map[string]string{},
 		queries: map[string]*query{}, windows: map[string]time.Duration{},
 	}
@@ -152,6 +162,9 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		if r.Pending != nil {
 			go c.send(r)
 		}
+		if r.Held || r.DeliveryPending != nil {
+			c.hold(r)
+		}
 	}
 	role.ServeRPC(cancel, g, ln)
 	defer g.Stop()
@@ -179,6 +192,9 @@ type channel struct {
 	egress *egress.Executor
 	window *signing.AttemptWindow
 	roots  *roots
+	// freezes is the contention bucket, read for the freeze marks; holding,
+	// the roots whose delivery waits on one (implementation §1.2.12).
+	freezes jetstream.KeyValue
 	// head is the Global Configuration as last read.
 	head atomic.Pointer[globalconfig.Record]
 
@@ -188,6 +204,7 @@ type channel struct {
 	byEntry    map[string]string // entry subtask's TaskID → TraceID
 	byDelivery map[string]string // delivery attempt's TaskID → TraceID
 	queries    map[string]*query
+	holding    map[string]bool
 	expired    []*channelv1.Expired
 	session    *session
 	// windows caches hitl_response_window by config_version: it is pinned per trace.

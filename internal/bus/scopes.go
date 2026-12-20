@@ -141,10 +141,15 @@ var ContextScope = Scope{
 // ChannelScope is the channel role's: it opens traces and their entry subtasks,
 // and claims and closes the queries of its audience (architecture §3.5). It
 // reads the rates bucket, as a node does, for the entry subtask's embedding
-// (implementation §1.2.15).
+// (implementation §1.2.15), and the freeze keys of the contention bucket, on
+// which it holds the delivery of the outcome (implementation §1.2.1, §1.2.12).
 var ChannelScope = Scope{
-	Role:      "channel",
-	Publish:   join(consumerPub, configRead, ratesRead, participant, []string{"task.announced.>"}),
+	Role: "channel",
+	Publish: join(consumerPub, configRead, ratesRead, participant, []string{
+		"task.announced.>",
+		"$JS.API.STREAM.INFO.KV_" + BucketContention,
+		"$JS.API.DIRECT.GET.KV_" + BucketContention + ".$KV." + BucketContention + ".freeze.trace.>",
+	}),
 	Subscribe: inboxSub,
 }
 
@@ -168,11 +173,17 @@ var SpawnerScope = Scope{
 // TracingCollectorScope is the Tracing Collector's: it observes every event that
 // carries traceparent (architecture §3.2), claims and closes trace_query
 // (architecture §3.10), and writes the Contention Registry's keys and the
-// lifetime of its buckets (architecture §3.15.2, implementation §1.2.10).
+// lifetime of its buckets (architecture §3.15.2, implementation §1.2.10). On a
+// crossed budget it opens the operator's query, broadcasts trace_risk and
+// aborts the entry subtask (architecture §3.15.2, §3.15.6).
 var TracingCollectorScope = Scope{
 	Role: "tracing_collector",
 	Publish: join(consumerPub, configRead, participant,
-		kvWrite(BucketContention), kvWrite(BucketBudget)),
+		kvWrite(BucketContention), kvWrite(BucketBudget), []string{
+			"task.announced.hitl_contact_operator",
+			"task.aborted.>",
+			"notice.trace_risk",
+		}),
 	Subscribe: inboxSub,
 }
 

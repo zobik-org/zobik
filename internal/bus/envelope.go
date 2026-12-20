@@ -98,8 +98,9 @@ func Schema(name string) (*schema.Schema, error) {
 // topicSchemas names the schemas of the data a fixed-convention topic fixes for
 // typ, chosen by the topic and, in node_retire and the hitl_contact_* family,
 // by kind (implementation §10.1): <topic>.schema.json for the announcement and
-// <topic>.completed.schema.json for its answer. An announcement whose kind has
-// no schema of its own validates against the topic's common part.
+// <topic>.completed.schema.json for its answer, and <topic>.notice.schema.json
+// for a notice. An announcement whose kind has no schema of its own validates
+// against the topic's common part.
 func topicSchemas(typ, topic, kind string) []string {
 	if strings.HasPrefix(topic, hitlPrefix) {
 		topic = "hitl_contact"
@@ -108,6 +109,8 @@ func topicSchemas(typ, topic, kind string) []string {
 		return []string{topic + "." + kind + ".schema.json", topic + ".schema.json"}
 	}
 	switch typ {
+	case TypeNotice:
+		return []string{topic + ".notice.schema.json"}
 	case TypeAnnounced:
 		return []string{topic + ".schema.json"}
 	case TypeCompleted:
