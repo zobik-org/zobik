@@ -93,9 +93,10 @@ type view struct {
 	entry, current *fact
 	closed         bool
 	rootClosed     bool
-	released       bool
-	byTopic        []topicCount
-	base           contention.Budget
+	// released is the entry's attempt the trace was released on, if it was.
+	released string
+	byTopic  []topicCount
+	base     contention.Budget
 	// assignees are the identities each task was last awarded to.
 	assignees map[string]string
 }
@@ -238,13 +239,20 @@ func crossed(held contention.Budget, l contention.Limit) string {
 	return ""
 }
 
+// usable says whether the role holds enough of the trace to ask about it and
+// apply the answer: its root, its pinned version and its entry subtask.
+func (v *view) usable() bool {
+	return v != nil && v.root != "" && v.version != "" && v.entry != nil
+}
+
 // check freezes the trace if its accumulated count crossed its limit: the
 // mark with the TaskID of the query, the query and the notice, in that order
 // (architecture §3.15.2). A trace already frozen holds its question; one whose
-// root closed, or that the role released, is not frozen again.
+// root closed, or that the role released on the entry's last attempt, is not
+// frozen again.
 func (c *collector) check(ctx context.Context, traceID string, held contention.Budget) error {
 	v := c.viewOf(traceID)
-	if v == nil || v.rootClosed || v.released || v.root == "" || v.version == "" || v.entry == nil {
+	if !v.usable() || v.rootClosed || v.released != "" && v.released == v.current.Task {
 		return nil
 	}
 	th, err := c.thresholds(ctx, v.version)
@@ -289,7 +297,7 @@ func (c *collector) resume(ctx context.Context, traceID string) error {
 // then it records in the key that the attempt went out (architecture §3.15.2).
 func (c *collector) ask(ctx context.Context, traceID string, fz contention.Freeze, rev uint64) error {
 	v := c.viewOf(traceID)
-	if v == nil || v.root == "" || v.entry == nil {
+	if !v.usable() {
 		return fmt.Errorf("the trace %s is not held", traceID)
 	}
 	th, err := c.thresholds(ctx, v.version)
@@ -393,6 +401,12 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 	if fz == nil || fz.TaskID != f.Task {
 		return nil
 	}
+	// An answer the role cannot apply is let go: unrenewed, the mark expires
+	// with its question (architecture §3.15.3).
+	if !c.viewOf(traceID).usable() {
+		log.Printf("tracing_collector: the answer %s of %s finds the trace not held: left to expire", f.Task, traceID)
+		return nil
+	}
 	switch f.Type {
 	case bus.TypeCompleted:
 		v := c.viewOf(traceID)
@@ -442,7 +456,7 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 // §3.15.6).
 func (c *collector) decide(ctx context.Context, traceID string, fz contention.Freeze, decision string) error {
 	v := c.viewOf(traceID)
-	if v == nil {
+	if !v.usable() {
 		return fmt.Errorf("the trace %s is not held", traceID)
 	}
 	if decision == decisionContinue {
@@ -483,10 +497,14 @@ func (c *collector) extend(ctx context.Context, traceID string, v *view, fz cont
 	next := l
 	next.ExtensionsGranted++
 	next.Decided = fz.TaskID
-	if fz.ThresholdCrossed != crossedReopens {
+	// The dimension that crossed is extended, and so is one that crossed
+	// while the trace waited: the query's own rounds count in it, and leaving
+	// it over its limit would ask again what was just answered.
+	now := crossed(*held, l)
+	if fz.ThresholdCrossed != crossedReopens || now == crossedCost || now == crossedBoth {
 		next.Cost = held.Cost + th.extensionCost
 	}
-	if fz.ThresholdCrossed != crossedCost {
+	if fz.ThresholdCrossed != crossedCost || now == crossedReopens || now == crossedBoth {
 		next.Reopens = held.Reopens + th.extensionReopens
 	}
 	value, _ := json.Marshal(next)
@@ -507,10 +525,11 @@ func (c *collector) release(ctx context.Context, traceID string, v *view, fz con
 	c.mu.Lock()
 	t := c.traces[traceID]
 	var err error
-	if t != nil && !t.Released {
-		t.Released = true
+	if t != nil && t.Released != v.current.Task {
+		was := t.Released
+		t.Released = v.current.Task
 		if err = c.store.save(t); err != nil {
-			t.Released = false
+			t.Released = was
 		}
 	}
 	c.mu.Unlock()
@@ -547,33 +566,36 @@ func (c *collector) release(ctx context.Context, traceID string, v *view, fz con
 }
 
 // renewFreezes rewrites unchanged the freeze of each frozen trace the lease
-// covers, so it lives coverage_lease_ttl past the last renewal, and announces
-// the question of one whose write was cut short (architecture §3.15.2,
-// §3.15.3).
-func (c *collector) renewFreezes(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, opTimeout)
-	defer cancel()
-	list, err := contention.Freezes(ctx, c.contention)
+// covers and the role holds, so it lives coverage_lease_ttl past the last
+// renewal, and announces the question of one whose write was cut short
+// (architecture §3.15.2, §3.15.3). The mark of a trace the role does not hold
+// is left to expire: nobody here could apply its answer. Each key has its own
+// timeout, and a key that fails is logged and left for the next pass.
+func (c *collector) renewFreezes(ctx context.Context) {
+	lctx, cancel := context.WithTimeout(ctx, opTimeout)
+	list, err := contention.Freezes(lctx, c.contention)
+	cancel()
 	if err != nil {
-		return err
+		log.Printf("tracing_collector: listing the freezes: %v", err)
+		return
 	}
 	for _, f := range list {
-		if f.TraceID == "" || !lease.Covers(f.TraceID) {
+		if f.TraceID == "" || !lease.Covers(f.TraceID) || !c.viewOf(f.TraceID).usable() {
 			continue
 		}
-		rev, err := c.contention.Update(ctx, contention.FreezeKey(f.TraceID), f.Value, f.Revision)
-		if errors.Is(err, jetstream.ErrKeyExists) {
-			continue // written since it was listed: renewed by that write
-		}
-		if err != nil {
-			return err
-		}
+		kctx, cancel := context.WithTimeout(ctx, opTimeout)
+		rev, err := c.contention.Update(kctx, contention.FreezeKey(f.TraceID), f.Value, f.Revision)
 		var fz contention.Freeze
-		if json.Unmarshal(f.Value, &fz) == nil && !fz.Announced && c.viewOf(f.TraceID) != nil {
-			if err := c.ask(ctx, f.TraceID, fz, rev); err != nil {
+		switch {
+		case errors.Is(err, jetstream.ErrKeyExists):
+			// Written since it was listed: renewed by that write.
+		case err != nil:
+			log.Printf("tracing_collector: renewing the freeze of %s: %v", f.TraceID, err)
+		case json.Unmarshal(f.Value, &fz) == nil && !fz.Announced:
+			if err := c.ask(kctx, f.TraceID, fz, rev); err != nil {
 				log.Printf("tracing_collector: announcing the question of %s: %v", f.TraceID, err)
 			}
 		}
+		cancel()
 	}
-	return nil
 }

@@ -304,11 +304,10 @@ func (c *collector) cover(ctx context.Context, l *role.Loop, js jetstream.JetStr
 }
 
 // renew renews the open questions and then the lease that declares them in
-// force (architecture §3.15.7).
+// force (architecture §3.15.7). A question that fails to renew does not hold
+// the lease: the network keeps its coverage, and the question its expiry.
 func (c *collector) renew(ctx context.Context, js jetstream.JetStream, kv jetstream.KeyValue, value []byte) (time.Duration, error) {
-	if err := c.renewFreezes(ctx); err != nil {
-		return 0, fmt.Errorf("the freezes: %w", err)
-	}
+	c.renewFreezes(ctx)
 	return c.renewLease(ctx, js, kv, value)
 }
 

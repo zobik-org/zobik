@@ -162,7 +162,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		if r.Pending != nil {
 			go c.send(r)
 		}
-		if r.Held {
+		if r.Held || r.DeliveryPending != nil {
 			c.hold(r)
 		}
 	}

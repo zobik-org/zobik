@@ -274,6 +274,35 @@ func TestFreezeAbandonClosedEntry(t *testing.T) {
 	f.answer(e.Subject, "abandon")
 	f.awaitUnfrozen(cover)
 	f.quiet(aborted, "task.aborted")
+	// A reopen of the entry after the release is new work: the budget holds it.
+	f.reopen(uuid.NewString(), f.entry, 2)
+	if e, _ := f.next(queries, "query on the reopened entry"); readQuery(t, e).Details.Cost != 3 {
+		t.Errorf("query %s", e.Data)
+	}
+}
+
+// continue also extends a dimension that crossed while the trace waited, as the
+// query's own rounds make the reopens cross (architecture §3.15.6).
+func TestFreezeContinueBoth(t *testing.T) {
+	f := newFixture(t, &backend{}, budgetLimits)
+	queries := f.Tap(bus.SubjectAnnounced("hitl_contact_operator"))
+	f.start()
+	budget, cover := f.registry()
+	f.opening()
+	f.reopens(2)
+	f.spend(uuid.NewString(), 2)
+	first, _ := f.next(queries, "query")
+	if q := readQuery(t, first); q.Details.ThresholdCrossed != "cost" {
+		t.Fatalf("query %+v", q)
+	}
+	f.unanswered(first.Subject, false)
+	second, _ := f.next(queries, "round 2")
+	f.answer(second.Subject, "continue")
+	f.awaitUnfrozen(cover)
+	l, _, err := contention.ReadLimit(f.Ctx, budget, f.trace)
+	if err != nil || l == nil || math.Abs(l.Cost-3) > 1e-9 || l.Reopens != 6 {
+		t.Errorf("limit %+v %v, want cost 3 and reopens 6", l, err)
+	}
 }
 
 // A round without an answer opens the next one; a vacant round after round 1
