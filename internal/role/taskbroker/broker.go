@@ -73,15 +73,28 @@ type worker struct {
 	auctions map[string]*auction
 	timers   map[string]*time.Timer
 	// early are the proposals that arrived before their announcement, by
-	// TaskID (implementation §1.2.7).
-	early map[string]*early
+	// TaskID and identity, and arrivals the same proposals in the order they
+	// came, which is the order they expire in (implementation §1.2.7).
+	early    map[string]map[string]kept
+	arrivals []arrival
+	sweep    *time.Timer
 }
 
-// early is what the first round of a not yet announced task will receive.
-type early struct {
-	at        time.Time
-	proposals map[string]proposal
+// kept is a proposal waiting for its announcement, and when it came.
+type kept struct {
+	proposal
+	at time.Time
 }
+
+// arrival names a kept proposal in the order they came.
+type arrival struct {
+	taskID, identity string
+	at               time.Time
+}
+
+// maxEarly bounds the proposals a topic keeps waiting for their announcement:
+// past it, a proposal outside a round is dropped as before.
+const maxEarly = 1024
 
 // auction collects the proposals of one round, which closes at deadline.
 type auction struct {
@@ -99,7 +112,7 @@ func (b *broker) do(topic string, op func(context.Context, *worker)) {
 	w, ok := b.workers[topic]
 	if !ok {
 		w = &worker{b: b, topic: topic, ops: make(chan func(context.Context, *worker), 64),
-			auctions: map[string]*auction{}, timers: map[string]*time.Timer{}, early: map[string]*early{}}
+			auctions: map[string]*auction{}, timers: map[string]*time.Timer{}, early: map[string]map[string]kept{}}
 		b.workers[topic] = w
 		go w.run()
 	}
@@ -235,40 +248,63 @@ func (w *worker) onProposed(m jetstream.Msg, identity string) {
 func (w *worker) keepEarly(taskID string, p proposal) {
 	now := time.Now()
 	w.pruneEarly(now)
-	e, ok := w.early[taskID]
-	if !ok {
-		e = &early{at: now, proposals: map[string]proposal{}}
-		w.early[taskID] = e
-	}
-	e.proposals[p.identity] = p
-}
-
-// joinEarly adds to the task's first round the proposals that arrived before
-// its announcement, within auction_timeout.
-func (w *worker) joinEarly(taskID string, now time.Time) {
-	w.pruneEarly(now)
-	e, ok := w.early[taskID]
-	if !ok {
+	if len(w.arrivals) >= maxEarly {
 		return
 	}
-	delete(w.early, taskID)
-	a := w.auctions[taskID]
-	for id, p := range e.proposals {
-		if _, ok := a.proposals[id]; !ok {
-			a.proposals[id] = p
-		}
+	byIdentity, ok := w.early[taskID]
+	if !ok {
+		byIdentity = map[string]kept{}
+		w.early[taskID] = byIdentity
+	}
+	byIdentity[p.identity] = kept{proposal: p, at: now}
+	w.arrivals = append(w.arrivals, arrival{taskID: taskID, identity: p.identity, at: now})
+	if w.sweep == nil {
+		w.armSweep()
 	}
 }
 
-// pruneEarly drops the kept proposals whose announcement did not come within
-// auction_timeout.
+// joinEarly adds to the task's first round, which it finds empty, the
+// proposals that arrived before its announcement within auction_timeout.
+func (w *worker) joinEarly(taskID string, now time.Time) {
+	w.pruneEarly(now)
+	for id, k := range w.early[taskID] {
+		w.auctions[taskID].proposals[id] = k.proposal
+	}
+	delete(w.early, taskID)
+}
+
+// pruneEarly drops the kept proposals that have waited longer than
+// auction_timeout, each counted from its own arrival. A proposal kept again
+// later, or already joined to its round, leaves only a stale arrival behind.
 func (w *worker) pruneEarly(now time.Time) {
 	timeout := w.b.params.Load().auctionTimeout
-	for id, e := range w.early {
-		if now.Sub(e.at) > timeout {
-			delete(w.early, id)
+	n := 0
+	for ; n < len(w.arrivals) && now.Sub(w.arrivals[n].at) > timeout; n++ {
+		a := w.arrivals[n]
+		if k, ok := w.early[a.taskID][a.identity]; ok && k.at.Equal(a.at) {
+			delete(w.early[a.taskID], a.identity)
+			if len(w.early[a.taskID]) == 0 {
+				delete(w.early, a.taskID)
+			}
 		}
 	}
+	w.arrivals = w.arrivals[n:]
+}
+
+// armSweep prunes the kept proposals once the oldest has expired, so a topic
+// that goes quiet does not hold them.
+func (w *worker) armSweep() {
+	if len(w.arrivals) == 0 {
+		w.sweep = nil
+		return
+	}
+	at := w.arrivals[0].at.Add(w.b.params.Load().auctionTimeout + time.Millisecond)
+	w.sweep = time.AfterFunc(time.Until(at), func() {
+		w.b.do(w.topic, func(_ context.Context, w *worker) {
+			w.pruneEarly(time.Now())
+			w.armSweep()
+		})
+	})
 }
 
 // closeAuction awards the round's highest admissible proposal, or leaves the

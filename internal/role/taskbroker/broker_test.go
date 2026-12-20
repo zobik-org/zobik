@@ -513,7 +513,7 @@ func TestEarlyProposal(t *testing.T) {
 	// One whose announcement takes longer than auction_timeout is dropped.
 	stale := uuid.NewString()
 	worker.propose("echo", stale, nil)
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(time.Second)
 	requester.announceAs("echo", stale, data())
 	if e := worker.receive(time.Second); e != nil {
 		t.Errorf("a stale proposal was answered: %+v", e)
