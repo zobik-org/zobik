@@ -72,6 +72,15 @@ type worker struct {
 	ops      chan func(context.Context, *worker)
 	auctions map[string]*auction
 	timers   map[string]*time.Timer
+	// early are the proposals that arrived before their announcement, by
+	// TaskID (implementation §1.2.7).
+	early map[string]*early
+}
+
+// early is what the first round of a not yet announced task will receive.
+type early struct {
+	at        time.Time
+	proposals map[string]proposal
 }
 
 // auction collects the proposals of one round, which closes at deadline.
@@ -90,7 +99,7 @@ func (b *broker) do(topic string, op func(context.Context, *worker)) {
 	w, ok := b.workers[topic]
 	if !ok {
 		w = &worker{b: b, topic: topic, ops: make(chan func(context.Context, *worker), 64),
-			auctions: map[string]*auction{}, timers: map[string]*time.Timer{}}
+			auctions: map[string]*auction{}, timers: map[string]*time.Timer{}, early: map[string]*early{}}
 		b.workers[topic] = w
 		go w.run()
 	}
@@ -166,6 +175,7 @@ func (w *worker) onAnnounced(ctx context.Context, m jetstream.Msg) {
 		return
 	default:
 		w.openAuction(ctx, e.Subject, e, now)
+		w.joinEarly(e.Subject, now)
 	}
 	m.Ack()
 }
@@ -196,7 +206,8 @@ type proposalData struct {
 
 // onProposed adds a proposal to the task's open round. One that arrives
 // outside a round is discarded: the task is already out of UNASSIGNED, or it
-// is waiting to be announced again (architecture §3.1).
+// is waiting to be announced again (architecture §3.1). One on a task the
+// worker does not know yet waits for its announcement (implementation §1.2.7).
 func (w *worker) onProposed(m jetstream.Msg, identity string) {
 	defer m.Ack()
 	e, err := readEvent(m, 2, w.topic)
@@ -204,15 +215,60 @@ func (w *worker) onProposed(m jetstream.Msg, identity string) {
 		log.Printf("task_broker: dropping %s: %v", m.Subject(), err)
 		return
 	}
-	a, ok := w.auctions[e.Subject]
-	if !ok {
-		return
-	}
 	var d proposalData
 	if err := json.Unmarshal(e.Data, &d); err != nil {
 		return
 	}
-	a.proposals[identity] = proposal{identity: identity, declared: d.DeclaredSimilarity, credential: d.Credential}
+	p := proposal{identity: identity, declared: d.DeclaredSimilarity, credential: d.Credential}
+	if a, ok := w.auctions[e.Subject]; ok {
+		a.proposals[identity] = p
+		return
+	}
+	if _, known := w.timers[e.Subject]; !known {
+		w.keepEarly(e.Subject, p)
+	}
+}
+
+// keepEarly keeps a proposal on a task the worker has neither a round nor a
+// timer for: its announcement may still be on its way through the other
+// consumer (implementation §1.2.7).
+func (w *worker) keepEarly(taskID string, p proposal) {
+	now := time.Now()
+	w.pruneEarly(now)
+	e, ok := w.early[taskID]
+	if !ok {
+		e = &early{at: now, proposals: map[string]proposal{}}
+		w.early[taskID] = e
+	}
+	e.proposals[p.identity] = p
+}
+
+// joinEarly adds to the task's first round the proposals that arrived before
+// its announcement, within auction_timeout.
+func (w *worker) joinEarly(taskID string, now time.Time) {
+	w.pruneEarly(now)
+	e, ok := w.early[taskID]
+	if !ok {
+		return
+	}
+	delete(w.early, taskID)
+	a := w.auctions[taskID]
+	for id, p := range e.proposals {
+		if _, ok := a.proposals[id]; !ok {
+			a.proposals[id] = p
+		}
+	}
+}
+
+// pruneEarly drops the kept proposals whose announcement did not come within
+// auction_timeout.
+func (w *worker) pruneEarly(now time.Time) {
+	timeout := w.b.params.Load().auctionTimeout
+	for id, e := range w.early {
+		if now.Sub(e.at) > timeout {
+			delete(w.early, id)
+		}
+	}
 }
 
 // closeAuction awards the round's highest admissible proposal, or leaves the
