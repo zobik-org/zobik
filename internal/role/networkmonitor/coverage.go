@@ -36,6 +36,10 @@ var coverageOptions = []string{decisionWait, decisionUncontained}
 // minCycle is the shortest wait between two reads of the coverage.
 const minCycle = 100 * time.Millisecond
 
+// coverageRetries are the tries a close of a coverage question gets before it
+// is let go and the question asked again.
+const coverageRetries = 10
+
 // keyCoverage prefixes the key of each root the role opened for a coverage
 // question, by its TraceID (implementation §1.2.8).
 const keyCoverage = "coverage_query."
@@ -181,6 +185,10 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 	}
 	m.reann.trim(now, ttl, since)
+	if r != nil && r.Decision == "" && r.Requester == m.id && m.reask.Load() {
+		return m.reaskQuestion(ctx, r, rev)
+	}
+	m.reask.Store(false)
 	if err := m.sweep(ctx, r); err != nil {
 		return err
 	}
@@ -249,6 +257,26 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		return err
 	}
 	m.cov.renewed = now
+	return nil
+}
+
+// reaskQuestion ends the open question whose close the role may have missed:
+// it deletes the key over the revision read and closes the question's root, so
+// the next read asks again; an answer to it finds another key and is discarded
+// (implementation §1.2.8).
+func (m *monitor) reaskQuestion(ctx context.Context, r *contention.Risk, rev uint64) error {
+	log.Printf("network_monitor: the close of the coverage question %s may have been missed: asking again", r.TaskID)
+	if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		return err
+	}
+	if q := m.queryOf(r.TaskID); q != nil {
+		c := q.clone()
+		c.Closed = true
+		if err := m.putQuery(ctx, c); err != nil {
+			return err
+		}
+	}
+	m.reask.Store(false)
 	return nil
 }
 

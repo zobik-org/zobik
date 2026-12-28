@@ -91,6 +91,10 @@ type monitor struct {
 	head    *globalconfig.Record
 	// reann are the re-announcements the role observed, for the evidence.
 	reann reannounced
+	// reask says that the close of the open coverage question may have been
+	// missed: an observation gap in the task family, or a close not applied
+	// after retrying (implementation §1.2.8).
+	reask atomic.Bool
 	// read is, per family, the server's time before which every stored event
 	// has been applied.
 	read map[string]time.Time
@@ -327,11 +331,12 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			msg.NakWithDelay(time.Second)
 			return
 		}
-		// Retried in place, as the aggregate is: a later event of the same
-		// question, such as its answer after its award, needs this one
-		// applied. An error that retrying does not clear is let go, so it does
-		// not hold the family back.
-		for {
+		// Retried in place: a later event of the same question, such as its
+		// answer after its award, needs this one applied. One the retries do
+		// not apply is let go, so the contention bucket does not hold the
+		// family back, and the open question is asked again (implementation
+		// §1.2.8); an error that retrying does not clear is let go at once.
+		for try := 1; ; try++ {
 			err := m.coverageEvent(ctx, e, msg.Subject())
 			if err == nil {
 				break
@@ -342,6 +347,10 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
 			var p permanent
 			if errors.As(err, &p) {
+				break
+			}
+			if try == coverageRetries {
+				m.reask.Store(true)
 				break
 			}
 			select {
@@ -360,6 +369,7 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored time.Time, e *bus.Event, subject string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	gap := family == "task" && m.st.marks[family].Seq != 0 && seq > m.st.marks[family].Seq+1
 	d := m.st.observe(family, seq, stored, e, subject, m.params)
 	for id, a := range d.nodes {
 		a.Applied[family] = seq
@@ -388,6 +398,9 @@ func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored t
 	m.st.marks[family] = mk
 	if family == "task" {
 		m.reann.observe(seq, stored, e)
+	}
+	if gap {
+		m.reask.Store(true)
 	}
 	return nil
 }
