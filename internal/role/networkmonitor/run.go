@@ -339,9 +339,7 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 		// go at once.
 		until := time.Now().Add(coverageRetryFor)
 		for {
-			tctx, cancel := context.WithTimeout(ctx, coverageTry)
-			err := m.coverageEvent(tctx, e, msg.Subject())
-			cancel()
+			err := m.coverageEvent(ctx, e, msg.Subject())
 			if err == nil {
 				break
 			}
@@ -350,10 +348,7 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			}
 			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
 			var p permanent
-			if errors.As(err, &p) {
-				break
-			}
-			if time.Now().Add(time.Second).After(until) {
+			if errors.As(err, &p) || time.Now().Add(time.Second).After(until) {
 				m.reask.Store(true)
 				break
 			}

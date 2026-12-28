@@ -37,3 +37,19 @@ func TestCoverageReadParts(t *testing.T) {
 		}
 	}
 }
+
+// A lease rewritten over a smaller range gave up the rest, which counts at once
+// (implementation §1.2.8).
+func TestCoverageReadShrunk(t *testing.T) {
+	ttl := 30 * time.Second
+	t0 := time.Now()
+	whole := contention.Lease{Key: "coverage.0000000000000000", Range: contention.Range{From: "0000000000000000", To: "ffffffffffffffff"}, Written: t0}
+	half := whole
+	half.Range.To, half.Written = "7fffffffffffffff", t0.Add(time.Second)
+	var cov coverage
+	cov.read([]contention.Lease{whole}, t0, ttl)
+	lost, _ := cov.read([]contention.Lease{half}, t0.Add(time.Second), ttl)
+	if len(lost) != 1 || lost[0].From != "8000000000000000" || !lost[0].expiry.Equal(t0.Add(time.Second)) {
+		t.Errorf("what the lease gave up %+v", lost)
+	}
+}

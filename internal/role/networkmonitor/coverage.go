@@ -36,12 +36,12 @@ var coverageOptions = []string{decisionWait, decisionUncontained}
 // minCycle is the shortest wait between two reads of the coverage.
 const minCycle = 100 * time.Millisecond
 
-// A close of a coverage question is retried for coverageRetryFor, under the
-// consumer's acknowledgement wait, each try within coverageTry, before it is
-// let go and the question asked again.
+// A close of a coverage question is retried for coverageRetryFor, each try
+// within coverageTry from when it holds the coverage's lock, before it is let
+// go and the question asked again.
 const (
-	coverageRetryFor = 10 * time.Second
-	coverageTry      = 3 * time.Second
+	coverageRetryFor = 20 * time.Second
+	coverageTry      = 5 * time.Second
 )
 
 // keyCoverage prefixes the key of each root the role opened for a coverage
@@ -276,7 +276,10 @@ func (m *monitor) reaskQuestion(ctx context.Context, r *contention.Risk, rev uin
 	if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
 	}
-	if q := m.queryOf(r.TaskID); q != nil {
+	// A root that announced nothing is dropped, as in the sweep.
+	if q := m.queryOf(r.TaskID); q != nil && !q.Announced {
+		return m.dropQuery(ctx, q.Root.TraceID)
+	} else if q != nil {
 		c := q.clone()
 		c.Closed = true
 		if err := m.putQuery(ctx, c); err != nil {
@@ -314,7 +317,8 @@ func (m *monitor) sweep(ctx context.Context, r *contention.Risk) error {
 // stretch outside a live range. What a lease the role saw disappear held
 // counts at once, with that lease's last write plus ttl as its expiry; a part
 // the role did not see covered counts once it stays uncovered for ttl from when
-// it was first seen so, which is its expiry; and a part keeps its sighting and
+// it was first seen so, which is its expiry; a lease rewritten over a smaller
+// range gave up the rest; and a part keeps its sighting and
 // expiry while it stays uncovered (implementation §1.2.8).
 func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Duration) (lost []stretch, gaps []contention.Range) {
 	live := map[string]contention.Lease{}
@@ -325,14 +329,19 @@ func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Durat
 	}
 	var vanished []stretch
 	for k, l := range c.seen {
-		if _, ok := live[k]; !ok {
-			// The lifetime the lease had may be shorter than the current one:
-			// an expiry is never later than the read that saw it gone.
-			x := l.Written.Add(ttl)
-			if x.After(now) {
-				x = now
-			}
-			vanished = append(vanished, stretch{Range: l.Range, first: now, expiry: x})
+		// What a lease gave up, gone or rewritten over a smaller range.
+		gone := []contention.Range{l.Range}
+		if n, ok := live[k]; ok {
+			gone = l.Range.Minus([]contention.Range{n.Range})
+		}
+		// The lifetime the lease had may be shorter than the current one: an
+		// expiry is never later than the read that saw it gone.
+		x := l.Written.Add(ttl)
+		if x.After(now) {
+			x = now
+		}
+		for _, g := range gone {
+			vanished = append(vanished, stretch{Range: g, first: now, expiry: x})
 		}
 	}
 	// Where vanished leases overlap, the older expiry holds.
@@ -605,6 +614,10 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 	}
 	m.cmu.Lock()
 	defer m.cmu.Unlock()
+	// The try's time counts from the lock: the wait for a coverage cycle is
+	// not the bucket's.
+	ctx, cancel := context.WithTimeout(ctx, coverageTry)
+	defer cancel()
 	if awarded {
 		q := m.queryOf(e.Subject)
 		if q == nil || q.Assignees[e.Subject] == tokens[2] {
@@ -621,8 +634,6 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 	if q == nil || q.Closed || q.last() != e.Subject {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, opTimeout)
-	defer cancel()
 	r, rev, err := contention.ReadRisk(ctx, m.contention)
 	var syntax *json.SyntaxError
 	var typ *json.UnmarshalTypeError
