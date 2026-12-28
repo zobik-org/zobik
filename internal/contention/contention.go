@@ -326,12 +326,14 @@ func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
 const RiskCoverageKey = "risk.coverage"
 
 // Risk is the value of risk:coverage (implementation §1.2.10): the question's
-// last attempt with its place in its lineage, as in Freeze; Since, the oldest
+// last attempt with its place in its lineage, as in Freeze; Requester, the
+// Network Monitor instance whose write opened it; Since, the oldest
 // expiry of its partitions; the Partitions it asks about, of which Added are
 // those whose notices its first attempt broadcasts; and Decision, the answer
 // or the silence once stamped.
 type Risk struct {
 	TaskID          string    `json:"task_id"`
+	Requester       string    `json:"requester"`
 	Attempts        int       `json:"attempts"`
 	PreviousAttempt string    `json:"previous_attempt,omitempty"`
 	FinalRound      bool      `json:"final_round,omitempty"`

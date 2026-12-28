@@ -185,7 +185,9 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if len(added) > 0 {
 		return m.openQuestion(ctx, head, r.Partitions, added, r.Since, rev)
 	}
-	if !r.Announced {
+	// The write is the election: only the instance that opened the question
+	// asks it (architecture §3.15.7).
+	if !r.Announced && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
 	}
 	// The key lives the bucket's lifetime, which the Tracing Collector sets
@@ -366,7 +368,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 	if err := m.putQuery(ctx, q); err != nil {
 		return err
 	}
-	r := contention.Risk{TaskID: q.last(), Attempts: 1, Since: since, Partitions: slices.Clone(previous)}
+	r := contention.Risk{TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since, Partitions: slices.Clone(previous)}
 	for _, p := range added {
 		r.Partitions = append(r.Partitions, p.Range)
 		r.Added = append(r.Added, p.Range)
@@ -397,7 +399,8 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 // the root the role opened for it, and on its first attempt broadcasts one
 // notice on network_risk per partition the question adds; then it records in
 // the key that the attempt went out (architecture §3.15.7, implementation
-// §1.2.8). A key whose root the role does not hold gets a root of its own.
+// §1.2.8). A question this instance opened whose root it lost gets a root of
+// its own.
 func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contention.Risk, rev uint64) error {
 	q := m.queryOf(r.TaskID)
 	if q == nil {
@@ -581,7 +584,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			}
 			_ = json.Unmarshal(e.Data, &d) // a field of another type reads as absent
 			next := contention.Risk{
-				TaskID: coverageEventID(e.Subject, "reopen"), Attempts: r.Attempts + 1, PreviousAttempt: e.Subject,
+				TaskID: coverageEventID(e.Subject, "reopen"), Requester: r.Requester, Attempts: r.Attempts + 1, PreviousAttempt: e.Subject,
 				// The Spawner's close of a vacant round after round 1 ends the
 				// ordinary rounds (architecture §3.5.2, §3.13.2).
 				FinalRound: d.Vacant && r.Attempts > 1,
