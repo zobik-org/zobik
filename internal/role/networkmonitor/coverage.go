@@ -148,7 +148,8 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if st, err := m.contention.Status(ctx); err == nil && st.TTL() > 0 && st.TTL() < every {
 		every = st.TTL()
 	}
-	if now.Sub(m.cov.renewed) < every/3 {
+	// A lifetime shorter than three cycles is renewed on every cycle.
+	if every/3 >= cycle && now.Sub(m.cov.renewed) < every/3 {
 		return nil
 	}
 	value, _ := json.Marshal(r)
@@ -221,7 +222,13 @@ func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Durat
 			}
 		}
 		for _, l := range vanished {
-			if x := l.Written.Add(ttl); g.Overlaps(l.Range) && (s.expiry.IsZero() || x.Before(s.expiry)) {
+			// The lifetime the lease had may be shorter than the current one:
+			// an expiry is never later than the read that saw it gone.
+			x := l.Written.Add(ttl)
+			if x.After(now) {
+				x = now
+			}
+			if g.Overlaps(l.Range) && (s.expiry.IsZero() || x.Before(s.expiry)) {
 				s.expiry = x
 			}
 		}

@@ -321,10 +321,23 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			msg.NakWithDelay(time.Second)
 			return
 		}
-		if err := m.coverageEvent(ctx, e, msg.Subject()); err != nil {
+		// Retried in place, as the aggregate is: a later event of the same
+		// question, such as its answer after its award, needs this one applied.
+		for {
+			err := m.coverageEvent(ctx, e, msg.Subject())
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
-			msg.NakWithDelay(time.Second)
-			return
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+				l.Mark()
+			}
 		}
 	}
 	msg.Ack()
