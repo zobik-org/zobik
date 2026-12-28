@@ -153,10 +153,9 @@ func (m *monitor) coverageTick(ctx context.Context) error {
 	m.cmu.Lock()
 	defer m.cmu.Unlock()
 	m.head = head
-	if err := m.watchCoverage(ctx, head); err != nil {
-		return err
-	}
-	return m.settleCoverage(ctx)
+	// The roots of closed questions close even in a cycle that failed.
+	werr := m.watchCoverage(ctx, head)
+	return errors.Join(werr, m.settleCoverage(ctx))
 }
 
 // watchCoverage reads the coverage leases and keeps risk:coverage with the
@@ -173,6 +172,15 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	now := time.Now().UTC()
 	lost, gaps := m.cov.read(leases, now, ttl)
 	r, rev, err := contention.ReadRisk(ctx, m.contention)
+	if err != nil && rev != 0 {
+		// A value that does not decode holds no question: it goes, and the
+		// next read finds the key absent.
+		log.Printf("network_monitor: %v: deleted", err)
+		if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+		return nil
+	}
 	if err != nil {
 		return err
 	}
@@ -189,15 +197,19 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 	}
 	m.reann.trim(now, ttl, since)
-	if m.reask.Swap(false) && r != nil && r.Decision == "" && r.Requester == m.id {
-		if err := m.reaskQuestion(ctx, r, rev); err != nil {
+	// A close the role may have missed: the roots the key does not name close,
+	// and the open question it opened is asked again.
+	reask := m.reask.Swap(false)
+	if err := m.sweep(ctx, r, reask); err != nil {
+		m.reask.Store(reask)
+		return err
+	}
+	if reask && r != nil && r.Decision == "" && r.Requester == m.id {
+		if err := m.reaskQuestion(ctx, head, r, rev, lost); err != nil {
 			m.reask.Store(true)
 			return err
 		}
 		return nil
-	}
-	if err := m.sweep(ctx, r); err != nil {
-		return err
 	}
 	switch {
 	case len(gaps) == 0:
@@ -239,16 +251,20 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if !r.Announced && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
 	}
-	// Only the instance that opened an open question can carry it on: another
-	// leaves its key to expire, and the next read after that opens it again.
-	if r.Requester != m.id && r.Decision == "" {
-		return nil
-	}
 	// The key lives the bucket's lifetime, which the Tracing Collector sets
 	// (implementation §1.2.10): the renewal follows the shorter of the two.
 	every := ttl
 	if st, err := m.contention.Status(ctx); err == nil && st.TTL() > 0 && st.TTL() < every {
 		every = st.TTL()
+	}
+	// Only the instance that opened an open question can carry it on, and it
+	// rewrites the key every third of its lifetime: a key it left for two
+	// thirds is gone with it, and whoever reads it asks again.
+	if r.Requester != m.id && r.Decision == "" {
+		if now.Sub(r.Written) < every*2/3 {
+			return nil
+		}
+		return m.reaskQuestion(ctx, head, r, rev, lost)
 	}
 	// A lifetime shorter than three cycles shortens the cycle to a third of
 	// it, and is renewed on every cycle.
@@ -259,42 +275,67 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		return nil
 	}
 	value, _ := json.Marshal(r)
-	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); err != nil {
-		// A write that came first is read on the next cycle.
+	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); errors.Is(err, jetstream.ErrKeyExists) {
+		// A write that came first renewed it, and is read on the next cycle.
+		return nil
+	} else if err != nil {
 		return err
 	}
 	m.cov.renewed = now
 	return nil
 }
 
-// reaskQuestion ends the open question whose close the role may have missed:
-// it deletes the key over the revision read and closes the question's root, so
-// the next read asks again; an answer to it finds another key and is discarded
-// (implementation §1.2.8).
-func (m *monitor) reaskQuestion(ctx context.Context, r *contention.Risk, rev uint64) error {
-	log.Printf("network_monitor: the close of the coverage question %s may have been missed: asking again", r.TaskID)
-	if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
-		return err
-	}
+// reaskQuestion replaces an open question nobody will carry on: its close
+// may have been missed, or the instance that opened it is gone. Over the
+// revision read, the key gets a new question over the lost parts outside the
+// partitions settled with run_uncontained, which it keeps apart; with nothing
+// left to ask it keeps only those, stamped, or goes. An answer to the old
+// question finds another key and is discarded (implementation §1.2.8).
+func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, r *contention.Risk, rev uint64, lost []stretch) error {
+	log.Printf("network_monitor: the coverage question %s is carried on by nobody: asking again", r.TaskID)
 	// A root that announced nothing is dropped, as in the sweep.
 	if q := m.queryOf(r.TaskID); q != nil && !q.Announced {
-		return m.dropQuery(ctx, q.Root.TraceID)
-	} else if q != nil {
+		if err := m.dropQuery(ctx, q.Root.TraceID); err != nil {
+			return err
+		}
+	} else if q != nil && !q.Closed {
 		c := q.clone()
 		c.Closed = true
 		if err := m.putQuery(ctx, c); err != nil {
 			return err
 		}
 	}
+	var added []stretch
+	for _, p := range lost {
+		for _, part := range p.Minus(r.Uncontained) {
+			added = append(added, stretch{Range: part, expiry: p.expiry})
+		}
+	}
+	if len(added) > 0 {
+		return m.openQuestion(ctx, head, nil, r.Uncontained, added, time.Time{}, rev)
+	}
+	if len(r.Uncontained) == 0 {
+		if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+		return nil
+	}
+	settled := contention.Risk{Requester: m.id, Announced: true, Since: r.Since, Decision: decisionUncontained, Uncontained: r.Uncontained}
+	value, _ := json.Marshal(settled)
+	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
+		return err
+	}
 	return nil
 }
 
 // sweep ends the roots whose last attempt did not go out and that the key no
 // longer names, because nothing will close that attempt: one that announced
-// nothing is dropped, and one that did is closed (architecture §3.5.1).
-func (m *monitor) sweep(ctx context.Context, r *contention.Risk) error {
+// nothing is dropped, and one that did is closed (architecture §3.5.1). With
+// missed, the close of any attempt may have been missed, and it ends every
+// root the key does not name.
+func (m *monitor) sweep(ctx context.Context, r *contention.Risk, missed bool) error {
 	for id, q := range m.queries {
-		if q.Closed || q.LastOut || (r != nil && r.TaskID == q.last()) {
+		if q.Closed || (q.LastOut && !missed) || (r != nil && r.TaskID == q.last()) {
 			continue
 		}
 		if !q.Announced {
@@ -703,7 +744,13 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			if err != nil {
 				return err
 			}
-			return m.nextAttempt(ctx, q, next, rev)
+			// Once the key names the attempt, the close is applied: an
+			// announcement that fails is made by the next cycle, which finds
+			// the key not announced.
+			if err := m.nextAttempt(ctx, q, next, rev); err != nil {
+				log.Printf("network_monitor: announcing the coverage question %s: %v", next.TaskID, err)
+			}
+			return nil
 		}
 	}
 	c := q.clone()

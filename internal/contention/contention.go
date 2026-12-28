@@ -353,6 +353,8 @@ type Risk struct {
 	Added           []Range   `json:"added,omitempty"`
 	Decision        string    `json:"decision,omitempty"`
 	Uncontained     []Range   `json:"uncontained,omitempty"`
+	// Written is when the Bus stored the value read.
+	Written time.Time `json:"-"`
 }
 
 // ReadRisk reads risk:coverage and the revision it was read at; without one it
@@ -367,8 +369,11 @@ func ReadRisk(ctx context.Context, kv jetstream.KeyValue) (*Risk, uint64, error)
 	}
 	var r Risk
 	if err := json.Unmarshal(e.Value(), &r); err != nil {
-		return nil, 0, fmt.Errorf("contention: %s: %w", e.Key(), err)
+		// The revision goes with the error, so a value that does not decode
+		// can be replaced over it.
+		return nil, e.Revision(), fmt.Errorf("contention: %s: %w", e.Key(), err)
 	}
+	r.Written = e.Created()
 	return &r, e.Revision(), nil
 }
 

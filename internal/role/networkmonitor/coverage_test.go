@@ -469,3 +469,43 @@ func TestCoverageAborted(t *testing.T) {
 	})
 	waitRoot(t, roots, trace)
 }
+
+// An open question whose requester stopped renewing its key is asked again by
+// whoever reads it, keeping apart the partitions settled with run_uncontained
+// (implementation §1.2.8).
+func TestCoverageTakeover(t *testing.T) {
+	o := newObserverWith(t, map[string]any{"coverage_lease_ttl": 1500})
+	asked := o.Tap(bus.SubjectAnnounced(topicOperator))
+	e, _ := question(t, asked, 5*time.Second)
+	if e == nil {
+		t.Fatal("no question")
+	}
+	r := o.risk()
+	if r == nil || len(r.Partitions) != 1 {
+		t.Fatalf("the key %+v", r)
+	}
+	whole := r.Partitions[0]
+	// Another instance's question, over a part of the ring settled before.
+	settled := contention.Range{From: whole.From, To: "7fffffffffffffff"}
+	other := contention.Risk{TaskID: "another", Requester: "UOTHER", Attempts: 1, Announced: true, Since: r.Since,
+		Partitions: []contention.Range{{From: "8000000000000000", To: whole.To}}, Uncontained: []contention.Range{settled}}
+	value, _ := json.Marshal(other)
+	kv, err := o.JetStream(o.Conn(bus.NetworkMonitorScope.Role, nil)).KeyValue(o.Ctx, bus.BucketContention)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := kv.Put(o.Ctx, contention.RiskCoverageKey, value); err != nil {
+		t.Fatal(err)
+	}
+	e2, d2 := question(t, asked, 5*time.Second)
+	if e2 == nil || e2.Subject == e.Subject {
+		t.Fatal("the question was not asked again")
+	}
+	if p := d2["details"].(map[string]any)["partitions"].([]any); len(p) != 1 || p[0].(map[string]any)["from"] != "8000000000000000" {
+		t.Errorf("the question asked again %v", d2["details"])
+	}
+	o.eventually("the key was not taken over", 5*time.Second, func() bool {
+		r := o.risk()
+		return r != nil && r.Requester != "UOTHER" && len(r.Uncontained) == 1 && r.Uncontained[0] == settled
+	})
+}
