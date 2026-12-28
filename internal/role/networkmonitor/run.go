@@ -402,8 +402,8 @@ func (m *monitor) claim(ctx context.Context, e *bus.Event, subject string) error
 // coverage leases, classifies the closes whose grace_period has passed, closes
 // the roots of the reviews and of the coverage questions that closed and runs
 // the emission queue.
-func (m *monitor) tick(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+func (m *monitor) tick(parent context.Context) error {
+	ctx, cancel := context.WithTimeout(parent, opTimeout)
 	defer cancel()
 	head, _, err := globalconfig.Head(ctx, m.js)
 	if err != nil {
@@ -413,15 +413,18 @@ func (m *monitor) tick(ctx context.Context) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.params, m.version, m.head = ReadParams(head), head.ConfigVersion, head
+	// The coverage does not wait on the measurement, nor the measurement on
+	// it: each has its own deadline.
+	cctx, ccancel := context.WithTimeout(parent, opTimeout)
+	if err := m.watchCoverage(cctx, head); err != nil {
+		log.Printf("network_monitor: coverage: %v", err)
+	}
+	if err := m.settleCoverage(cctx); err != nil {
+		log.Printf("network_monitor: coverage: %v", err)
+	}
+	ccancel()
 	if err := m.clock.follow(ctx, m.js); err != nil {
 		return err
-	}
-	// The coverage does not wait on the measurement, nor the measurement on it.
-	if err := m.watchCoverage(ctx, head); err != nil {
-		log.Printf("network_monitor: coverage: %v", err)
-	}
-	if err := m.settleCoverage(ctx); err != nil {
-		log.Printf("network_monitor: coverage: %v", err)
 	}
 	if err := m.classifyClean(ctx); err != nil {
 		return err

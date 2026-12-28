@@ -41,14 +41,15 @@ const maxReannouncements = 100_000
 
 // coverageQuery is a root the role opened for a coverage question: the attempts
 // of the question, in order, and the identity each was awarded to. Announced
-// is its first attempt gone out: a root whose question was replaced or expired
-// before that receives no close. Closed is its last attempt's close with no
-// attempt after it: what is left is closing the root.
+// is some attempt gone out, and LastOut the last one: an attempt that did not
+// go out receives no close. Closed is its last attempt's close with no attempt
+// after it: what is left is closing the root.
 type coverageQuery struct {
 	Root      claim.Root        `json:"root"`
 	Attempts  []string          `json:"attempts"`
 	Assignees map[string]string `json:"assignees,omitempty"`
 	Announced bool              `json:"announced,omitempty"`
+	LastOut   bool              `json:"last_out,omitempty"`
 	Closed    bool              `json:"closed,omitempty"`
 }
 
@@ -109,6 +110,9 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		return err
 	}
 	m.cov.trim(now, ttl, r)
+	if err := m.sweep(ctx, r); err != nil {
+		return err
+	}
 	switch {
 	case len(gaps) == 0:
 		if r == nil {
@@ -153,6 +157,29 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		return err
 	}
 	m.cov.renewed = now
+	return nil
+}
+
+// sweep ends the roots whose last attempt did not go out and that the key no
+// longer names, because nothing will close that attempt: one that announced
+// nothing is dropped, and one that did is closed (architecture §3.5.1).
+func (m *monitor) sweep(ctx context.Context, r *contention.Risk) error {
+	for id, q := range m.st.queries {
+		if q.Closed || q.LastOut || (r != nil && r.TaskID == q.last()) {
+			continue
+		}
+		if !q.Announced {
+			if err := m.dropQuery(ctx, id); err != nil {
+				return err
+			}
+			continue
+		}
+		c := q.clone()
+		c.Closed = true
+		if err := m.putQuery(ctx, c); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -266,16 +293,8 @@ func (c *coverage) count(since time.Time, partitions []contention.Range) int {
 // added, whose first attempt broadcasts the notices of added: the root's key
 // first, then risk:coverage, write-if-absent or over the revision read, and
 // then the announcement (architecture §3.15.2, implementation §1.2.8). since is
-// the previous question's, which an older expiry lowers. A root whose question
-// never went out receives no close, so it is dropped.
+// the previous question's, which an older expiry lowers.
 func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, previous []contention.Range, added []stretch, since time.Time, rev uint64) error {
-	for id, q := range m.st.queries {
-		if !q.Announced {
-			if err := m.dropQuery(ctx, id); err != nil {
-				return err
-			}
-		}
-	}
 	for _, p := range added {
 		if since.IsZero() || p.expiry.Before(since) {
 			since = p.expiry
@@ -304,7 +323,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 		return m.dropQuery(ctx, q.Root.TraceID)
 	case err != nil:
 		// The write may have landed: the next read finds the key and asks
-		// from this root, or finds none and drops it.
+		// from this root, or finds another and the sweep drops it.
 		return err
 	}
 	m.cov.renewed = time.Now()
@@ -360,9 +379,9 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 	if err := bus.Publish(ctx, m.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
 		return err
 	}
-	if !q.Announced {
+	if !q.Announced || !q.LastOut {
 		c := q.clone()
-		c.Announced = true
+		c.Announced, c.LastOut = true, true
 		if err := m.putQuery(ctx, c); err != nil {
 			return err
 		}
@@ -509,7 +528,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 // nextAttempt adds to the root the attempt the key names and announces it.
 func (m *monitor) nextAttempt(ctx context.Context, q *coverageQuery, r contention.Risk, rev uint64) error {
 	c := q.clone()
-	c.Attempts = append(c.Attempts, r.TaskID)
+	c.Attempts, c.LastOut = append(c.Attempts, r.TaskID), r.Announced
 	if err := m.putQuery(ctx, c); err != nil {
 		return err
 	}
