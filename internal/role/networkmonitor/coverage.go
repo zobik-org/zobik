@@ -7,6 +7,7 @@ import (
 	"log"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -16,6 +17,7 @@ import (
 	"zobik.org/zobik/internal/claim"
 	"zobik.org/zobik/internal/contention"
 	"zobik.org/zobik/internal/globalconfig"
+	"zobik.org/zobik/internal/role"
 	"zobik.org/zobik/internal/signing"
 )
 
@@ -34,6 +36,10 @@ var coverageOptions = []string{decisionWait, decisionUncontained}
 // keyCoverage prefixes the key of each root the role opened for a coverage
 // question, by its TraceID (implementation §1.2.8).
 const keyCoverage = "coverage_query."
+
+// coverageRetries bounds how many times an event of a coverage question is
+// retried before it is let go.
+const coverageRetries = 30
 
 // maxReannouncements bounds the re-announcements the role keeps for the
 // evidence: past it, the oldest go, and the count is a floor.
@@ -55,8 +61,8 @@ type coverageQuery struct {
 
 func (q *coverageQuery) last() string { return q.Attempts[len(q.Attempts)-1] }
 
-// coverage is what the role keeps in memory of the leases between two reads,
-// and the re-announcements it observed (implementation §1.2.8).
+// coverage is what the role keeps in memory of the leases between two reads
+// (implementation §1.2.8).
 type coverage struct {
 	// seen is the last value read of each live lease, by its key.
 	seen map[string]contention.Lease
@@ -66,10 +72,14 @@ type coverage struct {
 	total int
 	// renewed is the last write of risk:coverage.
 	renewed time.Time
-	// reannounced are the re-announcements observed, in the order the stream
-	// stored them, and seq the last one's sequence.
-	reannounced []reannouncement
-	seq         uint64
+}
+
+// reannounced are the re-announcements the role observed, in the order the
+// stream stored them, and seq the last one's sequence.
+type reannounced struct {
+	mu   sync.Mutex
+	list []reannouncement
+	seq  uint64
 }
 
 // stretch is a stretch of the ring without coverage: when it was first seen
@@ -92,6 +102,40 @@ func coverageEventID(taskID, what string) string {
 	return uuid.NewSHA1(uuid.NameSpaceURL, []byte("zobik:network_monitor:"+what+":"+taskID)).String()
 }
 
+// coverageLoop is the coverage's cycle: each second it reads the head and
+// watches the leases, and closes the roots of the questions that closed.
+func (m *monitor) coverageLoop(ctx context.Context, l *role.Loop) {
+	t := time.NewTicker(cycle)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			l.Mark()
+			if err := m.coverageTick(ctx); err != nil {
+				log.Printf("network_monitor: coverage: %v", err)
+			}
+		}
+	}
+}
+
+func (m *monitor) coverageTick(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	head, _, err := globalconfig.Head(ctx, m.js)
+	if err != nil {
+		return err
+	}
+	m.cmu.Lock()
+	defer m.cmu.Unlock()
+	m.head = head
+	if err := m.watchCoverage(ctx, head); err != nil {
+		return err
+	}
+	return m.settleCoverage(ctx)
+}
+
 // watchCoverage reads the coverage leases and keeps risk:coverage with the
 // question about the stretches of the ring without coverage: it opens the
 // question, asks again about a partition the key does not name, renews the key
@@ -109,7 +153,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if err != nil {
 		return err
 	}
-	m.cov.trim(now, ttl, r)
+	m.reann.trim(now, ttl, r)
 	if err := m.sweep(ctx, r); err != nil {
 		return err
 	}
@@ -165,7 +209,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 // longer names, because nothing will close that attempt: one that announced
 // nothing is dropped, and one that did is closed (architecture §3.5.1).
 func (m *monitor) sweep(ctx context.Context, r *contention.Risk) error {
-	for id, q := range m.st.queries {
+	for id, q := range m.queries {
 		if q.Closed || q.LastOut || (r != nil && r.TaskID == q.last()) {
 			continue
 		}
@@ -248,8 +292,13 @@ func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Durat
 // source is not its requester, because a task's first announcement is its
 // requester's and the Task Broker publishes the rest (implementation §1.2.7,
 // §1.2.8). An event read again is not kept twice.
-func (c *coverage) observe(seq uint64, stored time.Time, e *bus.Event) {
-	if e == nil || e.Type != bus.TypeAnnounced || seq <= c.seq {
+func (c *reannounced) observe(seq uint64, stored time.Time, e *bus.Event) {
+	if e == nil || e.Type != bus.TypeAnnounced {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if seq <= c.seq {
 		return
 	}
 	c.seq = seq
@@ -260,29 +309,33 @@ func (c *coverage) observe(seq uint64, stored time.Time, e *bus.Event) {
 	if json.Unmarshal(e.Data, &d) != nil || e.Source == d.Requester || trace == "" {
 		return
 	}
-	c.reannounced = append(c.reannounced, reannouncement{stored: stored, position: contention.Position(trace)})
-	if over := len(c.reannounced) - maxReannouncements; over > 0 {
-		c.reannounced = slices.Delete(c.reannounced, 0, over)
+	c.list = append(c.list, reannouncement{stored: stored, position: contention.Position(trace)})
+	if over := len(c.list) - maxReannouncements; over > 0 {
+		c.list = slices.Delete(c.list, 0, over)
 	}
 }
 
 // trim keeps the re-announcements a question can still count: those of the
 // last two lifetimes, where the expiry of a lease that has just disappeared
 // falls, and those since the open question's since.
-func (c *coverage) trim(now time.Time, ttl time.Duration, r *contention.Risk) {
+func (c *reannounced) trim(now time.Time, ttl time.Duration, r *contention.Risk) {
 	from := now.Add(-2 * ttl)
 	if r != nil && r.Since.Before(from) {
 		from = r.Since
 	}
-	i, _ := slices.BinarySearchFunc(c.reannounced, from, func(x reannouncement, t time.Time) int { return x.stored.Compare(t) })
-	c.reannounced = slices.Delete(c.reannounced, 0, i)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	i, _ := slices.BinarySearchFunc(c.list, from, func(x reannouncement, t time.Time) int { return x.stored.Compare(t) })
+	c.list = slices.Delete(c.list, 0, i)
 }
 
 // count is the re-announcements stored since since whose trace falls in
 // partitions (architecture §3.15.7).
-func (c *coverage) count(since time.Time, partitions []contention.Range) int {
+func (c *reannounced) count(since time.Time, partitions []contention.Range) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	n := 0
-	for _, x := range c.reannounced {
+	for _, x := range c.list {
 		if x.stored.Before(since) {
 			continue
 		}
@@ -307,7 +360,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 			since = p.expiry
 		}
 	}
-	q := &coverageQuery{Root: claim.OpenRoot(m.version, topicOperator), Attempts: []string{uuid.NewString()}}
+	q := &coverageQuery{Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{uuid.NewString()}}
 	if err := m.putQuery(ctx, q); err != nil {
 		return err
 	}
@@ -344,9 +397,9 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 // the key that the attempt went out (architecture §3.15.7, implementation
 // §1.2.8). A key whose root the role does not hold gets a root of its own.
 func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contention.Risk, rev uint64) error {
-	q := m.st.queryOf(r.TaskID)
+	q := m.queryOf(r.TaskID)
 	if q == nil {
-		q = &coverageQuery{Root: claim.OpenRoot(m.version, topicOperator), Attempts: []string{r.TaskID}}
+		q = &coverageQuery{Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{r.TaskID}}
 		if err := m.putQuery(ctx, q); err != nil {
 			return err
 		}
@@ -361,7 +414,7 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 		"topic": topicOperator, "requester_identity": m.id,
 		"kind": kindCoverageLost, "scope": "network", "since": r.Since.Format(time.RFC3339Nano),
 		"options": coverageOptions, "outcome_if_silent": decisionWait,
-		"evidence": map[string]any{"reannouncements": m.cov.count(r.Since, r.Partitions)}, "details": details,
+		"evidence": map[string]any{"reannouncements": m.reann.count(r.Since, r.Partitions)}, "details": details,
 		"current_attempts": r.Attempts,
 	}
 	if r.PreviousAttempt != "" {
@@ -425,9 +478,9 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 	return nil
 }
 
-// queryOf is the root whose attempts include taskID.
-func (s *state) queryOf(taskID string) *coverageQuery {
-	for _, q := range s.queries {
+// queryOf is the root whose attempts include taskID. The caller holds cmu.
+func (m *monitor) queryOf(taskID string) *coverageQuery {
+	for _, q := range m.queries {
 		if slices.Contains(q.Attempts, taskID) {
 			return q
 		}
@@ -439,15 +492,24 @@ func (s *state) queryOf(taskID string) *coverageQuery {
 // award of an attempt, and its close, which stamps the answer or the silence in
 // risk:coverage or opens the next attempt (architecture §3.5.2, §3.15.7). A
 // close of an attempt that is not its root's last, or whose root already
-// closed, was already applied. A task.aborted is no answer and opens nothing,
-// as in the freeze.
+// closed, was already applied. A task.aborted is no answer: like the silence
+// of the final round, it is wait (architecture §3.15.7).
 func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject string) error {
 	tokens := strings.Split(subject, ".")
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	switch {
-	case e.Type == bus.TypeAssigned && len(tokens) == 3:
-		q := m.st.queryOf(e.Subject)
+	var d struct {
+		Topic string `json:"topic"`
+	}
+	_ = json.Unmarshal(e.Data, &d) // a field of another type reads as absent
+	awarded := e.Type == bus.TypeAssigned && len(tokens) == 3 && d.Topic == topicOperator
+	closed := (e.Type == bus.TypeCompleted || e.Type == bus.TypeFailed || e.Type == bus.TypeAborted) &&
+		len(tokens) == 4 && tokens[2] == m.id && tokens[3] == topicOperator
+	if !awarded && !closed {
+		return nil
+	}
+	m.cmu.Lock()
+	defer m.cmu.Unlock()
+	if awarded {
+		q := m.queryOf(e.Subject)
 		if q == nil || q.Assignees[e.Subject] == tokens[2] {
 			return nil
 		}
@@ -457,12 +519,8 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 		}
 		c.Assignees[e.Subject] = tokens[2]
 		return m.putQuery(ctx, c)
-	case (e.Type == bus.TypeCompleted || e.Type == bus.TypeFailed) &&
-		len(tokens) == 4 && tokens[2] == m.id && tokens[3] == topicOperator:
-	default:
-		return nil
 	}
-	q := m.st.queryOf(e.Subject)
+	q := m.queryOf(e.Subject)
 	if q == nil || q.Closed || q.last() != e.Subject {
 		return nil
 	}
@@ -496,6 +554,11 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				decision = decisionWait
 			}
 			if err := m.stamp(ctx, *r, rev, decision); err != nil {
+				return err
+			}
+		case bus.TypeAborted:
+			log.Printf("network_monitor: the coverage question %s was aborted: wait", e.Subject)
+			if err := m.stamp(ctx, *r, rev, decisionWait); err != nil {
 				return err
 			}
 		case bus.TypeFailed:
@@ -561,7 +624,7 @@ func (m *monitor) stamp(ctx context.Context, r contention.Risk, rev uint64, deci
 // settleCoverage closes the root of every coverage question whose last attempt
 // closed (architecture §3.5.1).
 func (m *monitor) settleCoverage(ctx context.Context) error {
-	for id, q := range m.st.queries {
+	for id, q := range m.queries {
 		if !q.Closed {
 			continue
 		}
@@ -579,7 +642,7 @@ func (m *monitor) putQuery(ctx context.Context, q *coverageQuery) error {
 	if err := m.put(ctx, keyCoverage+q.Root.TraceID, q); err != nil {
 		return err
 	}
-	m.st.queries[q.Root.TraceID] = q
+	m.queries[q.Root.TraceID] = q
 	return nil
 }
 
@@ -589,7 +652,7 @@ func (m *monitor) dropQuery(ctx context.Context, traceID string) error {
 	if err := m.kv.Delete(dctx, keyCoverage+traceID); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 		return err
 	}
-	delete(m.st.queries, traceID)
+	delete(m.queries, traceID)
 	return nil
 }
 

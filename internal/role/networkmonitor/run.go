@@ -56,9 +56,6 @@ type state struct {
 	nodes   map[string]*Aggregate
 	marks   map[string]mark
 	reviews map[string]*Review
-	// queries are the roots the role opened for coverage questions, by TraceID
-	// (implementation §1.2.8).
-	queries map[string]*coverageQuery
 	// emissions are the reviews emitted in the last hour (implementation §5.7).
 	emissions []emission
 }
@@ -84,9 +81,16 @@ type monitor struct {
 	// (architecture §3.5.1).
 	version string
 	clock   admission
-	// head is the current Global Configuration as of the last read.
-	head *globalconfig.Record
-	cov  coverage
+	// cmu guards the coverage, which runs on a cycle of its own so that
+	// neither it nor the measurement waits on the other's I/O: what the role
+	// keeps of the leases, the roots of its coverage questions by TraceID, and
+	// the head as of the coverage's last read (implementation §1.2.8).
+	cmu     sync.Mutex
+	cov     coverage
+	queries map[string]*coverageQuery
+	head    *globalconfig.Record
+	// reann are the re-announcements the role observed, for the evidence.
+	reann reannounced
 	// read is, per family, the server's time before which every stored event
 	// has been applied.
 	read map[string]time.Time
@@ -155,6 +159,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	if o.Watch != nil {
 		workers.Go(func() { m.watch(ctx) })
 	}
+	workers.Go(func() { m.coverageLoop(ctx, rt.Loop("coverage", time.Minute)) })
 	rt.SetReady(true)
 
 	t := time.NewTicker(cycle)
@@ -182,7 +187,8 @@ func (m *monitor) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	st := state{self: m.id, nodes: map[string]*Aggregate{}, marks: map[string]mark{}, reviews: map[string]*Review{}, queries: map[string]*coverageQuery{}}
+	st := state{self: m.id, nodes: map[string]*Aggregate{}, marks: map[string]mark{}, reviews: map[string]*Review{}}
+	queries := map[string]*coverageQuery{}
 	lister, err := kv.ListKeys(ctx)
 	if err != nil {
 		return err
@@ -232,14 +238,14 @@ func (m *monitor) load(ctx context.Context) error {
 			if len(q.Attempts) == 0 {
 				return fmt.Errorf("%s: no attempt", k)
 			}
-			st.queries[q.Root.TraceID] = &q
+			queries[q.Root.TraceID] = &q
 		case k == keyEmissions:
 			if err := json.Unmarshal(e.Value(), &st.emissions); err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 		}
 	}
-	m.kv, m.contention, m.st = kv, ckv, st
+	m.kv, m.contention, m.st, m.queries = kv, ckv, st, queries
 	return nil
 }
 
@@ -322,8 +328,10 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			return
 		}
 		// Retried in place, as the aggregate is: a later event of the same
-		// question, such as its answer after its award, needs this one applied.
-		for {
+		// question, such as its answer after its award, needs this one
+		// applied. An error that outlasts the retries is let go, so it does
+		// not hold the family back.
+		for try := 1; ; try++ {
 			err := m.coverageEvent(ctx, e, msg.Subject())
 			if err == nil {
 				break
@@ -332,6 +340,9 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 				return
 			}
 			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
+			if try == coverageRetries {
+				break
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -375,7 +386,7 @@ func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored t
 	}
 	m.st.marks[family] = mk
 	if family == "task" {
-		m.cov.observe(seq, stored, e)
+		m.reann.observe(seq, stored, e)
 	}
 	return nil
 }
@@ -411,12 +422,11 @@ func (m *monitor) claim(ctx context.Context, e *bus.Event, subject string) error
 	return nil
 }
 
-// tick is the role's cycle: it reads the head and the history, watches the
-// coverage leases, classifies the closes whose grace_period has passed, closes
-// the roots of the reviews and of the coverage questions that closed and runs
-// the emission queue.
-func (m *monitor) tick(parent context.Context) error {
-	ctx, cancel := context.WithTimeout(parent, opTimeout)
+// tick is the role's cycle: it reads the head and the history, classifies the
+// closes whose grace_period has passed, closes the roots of the reviews that
+// closed and runs the emission queue.
+func (m *monitor) tick(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	head, _, err := globalconfig.Head(ctx, m.js)
 	if err != nil {
@@ -425,17 +435,7 @@ func (m *monitor) tick(parent context.Context) error {
 	m.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.params, m.version, m.head = ReadParams(head), head.ConfigVersion, head
-	// The coverage does not wait on the measurement, nor the measurement on
-	// it: each has its own deadline.
-	cctx, ccancel := context.WithTimeout(parent, opTimeout)
-	if err := m.watchCoverage(cctx, head); err != nil {
-		log.Printf("network_monitor: coverage: %v", err)
-	}
-	if err := m.settleCoverage(cctx); err != nil {
-		log.Printf("network_monitor: coverage: %v", err)
-	}
-	ccancel()
+	m.params, m.version = ReadParams(head), head.ConfigVersion
 	if err := m.clock.follow(ctx, m.js); err != nil {
 		return err
 	}

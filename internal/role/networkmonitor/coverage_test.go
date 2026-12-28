@@ -331,3 +331,24 @@ func TestCoverageGrows(t *testing.T) {
 		t.Errorf("the second notices %v", got)
 	}
 }
+
+// An attempt aborted is no answer: like the silence, it is wait, and the root
+// closes (implementation §1.2.8).
+func TestCoverageAborted(t *testing.T) {
+	o := newObserverWith(t, map[string]any{"coverage_lease_ttl": 1000})
+	nm := o.ID("network_monitor")
+	asked := o.Tap(bus.SubjectAnnounced(topicOperator))
+	roots := o.Tap(bus.SubjectTerminal(bus.TypeCompleted, nm, topicOperator))
+	e, _ := question(t, asked, 5*time.Second)
+	if e == nil {
+		t.Fatal("no question")
+	}
+	trace := bus.TraceID(e.TraceParent)
+	o.publish(bus.SubjectTerminal(bus.TypeAborted, nm, topicOperator), bus.TypeAborted, "UCOLLECTOR", e.Subject, trace,
+		map[string]any{"topic": topicOperator, "disposition": "abandoned"})
+	o.eventually("the abort was not stamped as wait", 5*time.Second, func() bool {
+		r := o.risk()
+		return r != nil && r.Decision == "wait"
+	})
+	waitRoot(t, roots, trace)
+}
