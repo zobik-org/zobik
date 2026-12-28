@@ -337,7 +337,7 @@ const RiskCoverageKey = "risk.coverage"
 // last attempt with its place in its lineage, as in Freeze; Requester, the
 // Network Monitor instance whose write opened it; Since, the oldest
 // expiry of its partitions; the Partitions it asks about, of which Added are
-// those whose notices its first attempt broadcasts; Decision, the answer
+// those whose notices it broadcasts, and Notified once they went out; Decision, the answer
 // or the silence once stamped; and Uncontained, the partitions an earlier
 // question of the key closed with run_uncontained, which are not asked about
 // again.
@@ -351,6 +351,7 @@ type Risk struct {
 	Since           time.Time `json:"since"`
 	Partitions      []Range   `json:"partitions"`
 	Added           []Range   `json:"added,omitempty"`
+	Notified        bool      `json:"notified,omitempty"`
 	Decision        string    `json:"decision,omitempty"`
 	Uncontained     []Range   `json:"uncontained,omitempty"`
 }

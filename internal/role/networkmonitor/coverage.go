@@ -340,7 +340,7 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 		}
 		return nil
 	}
-	settled := contention.Risk{Requester: m.id, Announced: true, Since: r.Since, Decision: decisionUncontained, Uncontained: r.Uncontained}
+	settled := contention.Risk{Requester: m.id, Announced: true, Notified: true, Since: r.Since, Decision: decisionUncontained, Uncontained: r.Uncontained}
 	value, _ := json.Marshal(settled)
 	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); err != nil && !errors.Is(err, jetstream.ErrKeyExists) {
 		return err
@@ -380,10 +380,10 @@ func still(r *contention.Risk, gaps []contention.Range, lost []stretch) []stretc
 }
 
 // unannounced splits the parts a key still holds: those whose notices did not go
-// out, because its question was not announced, are carried as added, so the
-// new question broadcasts them (implementation §1.2.8).
+// out are carried as added, so the new question broadcasts them
+// (implementation §1.2.8).
 func unannounced(r *contention.Risk, parts []stretch) (previous, carried []stretch) {
-	if r.Announced {
+	if r.Notified {
 		return parts, nil
 	}
 	for _, p := range parts {
@@ -672,7 +672,7 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 	if err := bus.Publish(ctx, m.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
 		return err
 	}
-	if r.Attempts == 1 {
+	if !r.Notified {
 		for _, p := range r.Added {
 			key := contention.CoverageKey(p)
 			nd := map[string]any{
@@ -684,7 +684,8 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 			if err != nil {
 				return permanent{err}
 			}
-			ne.ID = coverageEventID(r.TaskID, "notice:"+key)
+			// One id per question and partition, whichever attempt sends it.
+			ne.ID = coverageEventID(q.Root.TraceID, "notice:"+key)
 			if err := ne.ValidateTopic(); err != nil {
 				return permanent{err}
 			}
@@ -693,7 +694,7 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 			}
 		}
 	}
-	r.Announced = true
+	r.Announced, r.Notified = true, true
 	value, _ := json.Marshal(r)
 	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); err != nil {
 		// The next read finds the key not announced and announces it again,
@@ -819,7 +820,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				// The Spawner's close of a vacant round after round 1 ends the
 				// ordinary rounds (architecture §3.5.2, §3.13.2).
 				FinalRound: d.Vacant && r.Attempts > 1,
-				Since:      r.Since, Partitions: r.Partitions, Added: r.Added, Uncontained: r.Uncontained,
+				Since:      r.Since, Partitions: r.Partitions, Added: r.Added, Notified: r.Notified, Uncontained: r.Uncontained,
 			}
 			// The key first: the root learns of the attempt from it if the
 			// event comes again (above).
