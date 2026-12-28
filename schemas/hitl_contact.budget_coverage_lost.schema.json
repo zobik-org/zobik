@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/hitl_contact.budget_coverage_lost.schema.json",
+  "description": "The query the Network Monitor opens on hitl_contact_operator when partitions of the Tracing Collector's ring lose their coverage lease (architecture §3.15.7, implementation §1.2.8).",
+  "type": "object",
+  "required": ["kind", "scope", "since", "options", "outcome_if_silent", "evidence", "details"],
+  "properties": {
+    "kind": {"description": "budget_coverage_lost.", "type": "string"},
+    "scope": {"description": "network.", "type": "string"},
+    "since": {"description": "The oldest expiry of the partitions it asks about: oldest_lease_expiry.", "type": "string", "format": "date-time"},
+    "options": {
+      "description": "wait and run_uncontained.",
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "outcome_if_silent": {"description": "wait.", "type": "string"},
+    "evidence": {
+      "type": "object",
+      "required": ["reannouncements"],
+      "properties": {
+        "reannouncements": {"description": "The Task Broker's re-announcements stored since since of tasks whose TraceID falls in partitions (architecture §3.15.7).", "type": "integer", "minimum": 0}
+      }
+    },
+    "details": {
+      "description": "The decision's data (architecture §3.15.7).",
+      "type": "object",
+      "required": ["partitions", "partitions_total", "oldest_lease_expiry", "policy_in_effect"],
+      "properties": {
+        "partitions": {
+          "description": "The stretches of the ring without coverage, each from where it starts, both ends included, as 16 lowercase hexadecimal characters; a range with from greater than to wraps around the end of the ring (implementation §1.2.8, §1.2.10).",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["from", "to"],
+            "properties": {
+              "from": {"type": "string"},
+              "to": {"type": "string"}
+            }
+          }
+        },
+        "partitions_total": {"description": "The live leases and the stretches without coverage (implementation §1.2.8).", "type": "integer", "minimum": 1},
+        "oldest_lease_expiry": {"description": "When the oldest of the partitions lost its coverage.", "type": "string", "format": "date-time"},
+        "policy_in_effect": {"description": "The budget_coverage_policy of the current configuration: fail_closed or fail_open.", "type": "string"}
+      }
+    }
+  }
+}

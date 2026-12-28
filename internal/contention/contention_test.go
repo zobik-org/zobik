@@ -44,3 +44,41 @@ func TestCovers(t *testing.T) {
 		}
 	}
 }
+
+func TestUncovered(t *testing.T) {
+	const (
+		q1 = "4000000000000000"
+		q2 = "8000000000000000"
+		q3 = "c000000000000000"
+	)
+	cases := []struct {
+		name   string
+		ranges []Range
+		want   []Range
+	}{
+		{"no lease", nil, []Range{WholeRing}},
+		{"the whole ring", []Range{WholeRing}, []Range{}},
+		{"a hole in the middle", []Range{{"0000000000000000", "3fffffffffffffff"}, {q2, "ffffffffffffffff"}},
+			[]Range{{q1, "7fffffffffffffff"}}},
+		{"a hole across the end", []Range{{q1, "bfffffffffffffff"}},
+			[]Range{{q3, "3fffffffffffffff"}}},
+		{"a lease that wraps", []Range{{q3, "3fffffffffffffff"}},
+			[]Range{{q1, "bfffffffffffffff"}}},
+		{"two holes", []Range{{q1, "7fffffffffffffff"}, {q3, "ffffffffffffffff"}},
+			[]Range{{"0000000000000000", "3fffffffffffffff"}, {q2, "bfffffffffffffff"}}},
+		{"overlapping leases", []Range{{"0000000000000000", q2}, {q1, "ffffffffffffffff"}}, []Range{}},
+		{"a malformed lease", []Range{{"0", "f"}}, []Range{WholeRing}},
+	}
+	for _, c := range cases {
+		got := Uncovered(c.ranges)
+		if len(got) != len(c.want) {
+			t.Errorf("%s: Uncovered = %v, want %v", c.name, got, c.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != c.want[i] {
+				t.Errorf("%s: Uncovered = %v, want %v", c.name, got, c.want)
+			}
+		}
+	}
+}

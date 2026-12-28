@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -80,18 +82,79 @@ type Range struct {
 var WholeRing = Range{From: "0000000000000000", To: "ffffffffffffffff"}
 
 // Covers says whether the range covers the TraceID; a malformed range covers none.
-func (r Range) Covers(traceID string) bool {
+func (r Range) Covers(traceID string) bool { return r.Contains(Position(traceID)) }
+
+// Contains says whether the range holds the position; a malformed range holds none.
+func (r Range) Contains(p uint64) bool {
 	from, err1 := parse(r.From)
 	to, err2 := parse(r.To)
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	p := Position(traceID)
 	if from <= to {
 		return from <= p && p <= to
 	}
 	return p >= from || p <= to
 }
+
+// Start is the position the range starts at, and whether the range is well formed.
+func (r Range) Start() (uint64, bool) {
+	from, err1 := parse(r.From)
+	_, err2 := parse(r.To)
+	return from, err1 == nil && err2 == nil
+}
+
+// Uncovered are the stretches of the ring outside every range, each from where
+// it starts, and one that crosses the end of the ring wrapped around it
+// (implementation §1.2.8). A malformed range covers nothing.
+func Uncovered(ranges []Range) []Range {
+	type span struct{ from, to uint64 }
+	var spans []span
+	for _, r := range ranges {
+		from, err1 := parse(r.From)
+		to, err2 := parse(r.To)
+		switch {
+		case err1 != nil || err2 != nil:
+		case from <= to:
+			spans = append(spans, span{from, to})
+		default:
+			spans = append(spans, span{from, math.MaxUint64}, span{0, to})
+		}
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].from < spans[j].from })
+	var gaps []span
+	next, done := uint64(0), false
+	for _, s := range spans {
+		if done {
+			break
+		}
+		if s.from > next {
+			gaps = append(gaps, span{next, s.from - 1})
+		}
+		if s.to == math.MaxUint64 {
+			done = true
+		} else if s.to+1 > next {
+			next = s.to + 1
+		}
+	}
+	if !done {
+		gaps = append(gaps, span{next, math.MaxUint64})
+	}
+	// A stretch that ends at the end of the ring and one that starts at its
+	// beginning are the same stretch.
+	if n := len(gaps); n > 1 && gaps[0].from == 0 && gaps[n-1].to == math.MaxUint64 {
+		gaps[0].from = gaps[n-1].from
+		gaps = gaps[:n-1]
+		sort.Slice(gaps, func(i, j int) bool { return gaps[i].from < gaps[j].from })
+	}
+	out := make([]Range, 0, len(gaps))
+	for _, g := range gaps {
+		out = append(out, Range{From: hex16(g.from), To: hex16(g.to)})
+	}
+	return out
+}
+
+func hex16(p uint64) string { return fmt.Sprintf("%016x", p) }
 
 // FreezePrefix is the prefix of every freeze:trace:<TraceID> key.
 const FreezePrefix = "freeze.trace."
@@ -176,16 +239,23 @@ func Frozen(ctx context.Context, kv jetstream.KeyValue, traceID string) (bool, e
 	return err == nil, err
 }
 
-// Leases reads the ranges of the live coverage leases (architecture §3.15.7):
-// the bucket's lifetime removes a lease that is not renewed. A value that does
-// not decode covers nothing, so it is left out.
-func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
+// Lease is a live coverage lease: its key, its range and when it was last written.
+type Lease struct {
+	Key     string
+	Range   Range
+	Written time.Time
+}
+
+// ListLeases reads the live coverage leases (architecture §3.15.7): the
+// bucket's lifetime removes a lease that is not renewed. A value that does not
+// decode covers nothing, so it is left out.
+func ListLeases(ctx context.Context, kv jetstream.KeyValue) ([]Lease, error) {
 	w, err := kv.WatchFiltered(ctx, []string{coveragePrefix + "*"}, jetstream.IgnoreDeletes())
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = w.Stop() }()
-	var ranges []Range
+	var leases []Lease
 	for {
 		select {
 		case <-ctx.Done():
@@ -193,14 +263,75 @@ func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
 		case e, ok := <-w.Updates():
 			// The watch delivers the current values and then a nil entry.
 			if !ok || e == nil {
-				return ranges, nil
+				return leases, nil
 			}
 			var r Range
 			if err := json.Unmarshal(e.Value(), &r); err == nil {
-				ranges = append(ranges, r)
+				leases = append(leases, Lease{Key: e.Key(), Range: r, Written: e.Created()})
 			}
 		}
 	}
+}
+
+// Leases reads the ranges of the live coverage leases.
+func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
+	leases, err := ListLeases(ctx, kv)
+	if err != nil {
+		return nil, err
+	}
+	ranges := make([]Range, 0, len(leases))
+	for _, l := range leases {
+		ranges = append(ranges, l.Range)
+	}
+	return ranges, nil
+}
+
+// RiskCoverageKey is risk:coverage, which holds the open question of
+// budget_coverage_lost (architecture §3.15.2, §3.15.7).
+const RiskCoverageKey = "risk.coverage"
+
+// Risk is the value of risk:coverage (implementation §1.2.10): the question's
+// last attempt with its place in its lineage, as in Freeze; Since, the oldest
+// expiry of its partitions; the Partitions it asks about, of which Added are
+// those whose notices its first attempt broadcasts; and Decision, the answer
+// or the silence once stamped.
+type Risk struct {
+	TaskID          string    `json:"task_id"`
+	Attempts        int       `json:"attempts"`
+	PreviousAttempt string    `json:"previous_attempt,omitempty"`
+	FinalRound      bool      `json:"final_round,omitempty"`
+	Announced       bool      `json:"announced,omitempty"`
+	Since           time.Time `json:"since"`
+	Partitions      []Range   `json:"partitions"`
+	Added           []Range   `json:"added,omitempty"`
+	Decision        string    `json:"decision,omitempty"`
+}
+
+// Names says whether a partition of the question holds the position.
+func (r *Risk) Names(p uint64) bool {
+	for _, x := range r.Partitions {
+		if x.Contains(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReadRisk reads risk:coverage and the revision it was read at; without one it
+// returns nil and revision 0.
+func ReadRisk(ctx context.Context, kv jetstream.KeyValue) (*Risk, uint64, error) {
+	e, err := kv.Get(ctx, RiskCoverageKey)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	var r Risk
+	if err := json.Unmarshal(e.Value(), &r); err != nil {
+		return nil, 0, fmt.Errorf("contention: %s: %w", e.Key(), err)
+	}
+	return &r, e.Revision(), nil
 }
 
 // FreezeEntry is a freeze key as a listing reads it.

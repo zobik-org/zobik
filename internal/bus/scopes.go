@@ -216,11 +216,19 @@ func kvWrite(bucket string) []string {
 // NetworkMonitorScope is the Network Monitor's: it observes the task, prop and
 // notice families, keeps its aggregate in its bucket, claims and closes
 // node_query, and announces node_review in the trace it opens for each review
-// (architecture §3.5.1, §3.12.1, §3.12.3, implementation §1.2.8).
+// (architecture §3.5.1, §3.12.1, §3.12.3, implementation §1.2.8). It reads the
+// coverage leases and writes risk:coverage, opens the operator's query on a
+// partition without coverage and broadcasts network_risk, and reads the
+// announcements of the task family from a point in time, for that query's
+// evidence (architecture §3.15.7, implementation §1.2.8).
 var NetworkMonitorScope = Scope{
 	Role: "network_monitor",
-	Publish: join(consumerPub, configRead, participant, []string{
+	Publish: join(consumerPub, configRead, participant, kvRead(BucketContention), []string{
 		"task.announced.node_review",
+		"task.announced.hitl_contact_operator",
+		"notice.network_risk",
+		"$KV." + BucketContention + "." + "risk.coverage",
+		"$JS.API.STREAM.MSG.GET.task",
 		"$KV." + BucketMonitor + ".>",
 		"$JS.API.STREAM.INFO.KV_" + BucketMonitor,
 		"$JS.API.DIRECT.GET.KV_" + BucketMonitor + ".>",

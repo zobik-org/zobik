@@ -1,0 +1,18 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/network_risk.notice.schema.json",
+  "description": "The notice a structural producer broadcasts on network_risk: the subject is the resource it talks about, and it carries no traceparent (architecture §3.15.7). With budget_coverage_lost, the subject is the partition's lease key, coverage.<from>, and details carry task_id, the query that asks about it, partition, with from and to, partitions_total, oldest_lease_expiry and policy_in_effect (implementation §1.2.8). The common fields are in data.schema.json.",
+  "type": "object",
+  "required": ["kind", "details"],
+  "properties": {
+    "kind": {
+      "description": "The condition. Known values: those of architecture §3.15.7.",
+      "type": "string"
+    },
+    "details": {
+      "description": "The raw data of the condition, without a decision on top (architecture §3.8.2).",
+      "type": "object",
+      "additionalProperties": {"opaque": true}
+    }
+  }
+}

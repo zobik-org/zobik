@@ -56,17 +56,24 @@ type state struct {
 	nodes   map[string]*Aggregate
 	marks   map[string]mark
 	reviews map[string]*Review
+	// queries are the roots the role opened for coverage questions, by TraceID
+	// (implementation §1.2.8).
+	queries map[string]*coverageQuery
 	// emissions are the reviews emitted in the last hour (implementation §5.7).
 	emissions []emission
 }
 
 type monitor struct {
-	id       string
-	js       jetstream.JetStream
-	kv       jetstream.KeyValue
-	o        Options
-	claimant *claim.Claimant
-	context  contextv1.ContextStoreClient
+	id string
+	nc *nats.Conn
+	js jetstream.JetStream
+	kv jetstream.KeyValue
+	// contention is the Contention Registry's bucket of the coverage leases and
+	// risk:coverage (implementation §1.2.10).
+	contention jetstream.KeyValue
+	o          Options
+	claimant   *claim.Claimant
+	context    contextv1.ContextStoreClient
 	// leaseTTL is task_lease_ttl as of the last head read, in nanoseconds.
 	leaseTTL  atomic.Int64
 	answering sync.WaitGroup
@@ -78,6 +85,9 @@ type monitor struct {
 	// (architecture §3.5.1).
 	version string
 	clock   admission
+	// head is the current Global Configuration as of the last read.
+	head *globalconfig.Record
+	cov  coverage
 	// read is, per family, the server's time before which every stored event
 	// has been applied.
 	read map[string]time.Time
@@ -90,7 +100,9 @@ type monitor struct {
 // of the roster (architecture §3.12.1, §3.12.2), emits node_review through its
 // emission queue (architecture §3.12.3, implementation §5), and answers
 // node_query: the census from the Active Node Registry, the point form from
-// its aggregate (architecture §3.12.3). It is ready
+// its aggregate (architecture §3.12.3). It also watches the coverage leases and
+// asks the operator about a partition without coverage (architecture §3.15.7,
+// implementation §1.2.8). It is ready
 // once it reads the Global Configuration and its history, binds its consumers,
 // loads its aggregate and reads the roster.
 func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error {
@@ -115,7 +127,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	}
 	defer conn.Close()
 	m := &monitor{
-		id: rt.ID, js: js, o: o,
+		id: rt.ID, nc: nc, js: js, o: o, head: head,
 		claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic),
 		context:  contextv1.NewContextStoreClient(conn),
 		params:   ReadParams(head),
@@ -167,7 +179,11 @@ func (m *monitor) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	st := state{self: m.id, nodes: map[string]*Aggregate{}, marks: map[string]mark{}, reviews: map[string]*Review{}}
+	ckv, err := m.js.KeyValue(ctx, bus.BucketContention)
+	if err != nil {
+		return err
+	}
+	st := state{self: m.id, nodes: map[string]*Aggregate{}, marks: map[string]mark{}, reviews: map[string]*Review{}, queries: map[string]*coverageQuery{}}
 	lister, err := kv.ListKeys(ctx)
 	if err != nil {
 		return err
@@ -209,13 +225,22 @@ func (m *monitor) load(ctx context.Context) error {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 			st.reviews[r.TaskID] = &r
+		case strings.HasPrefix(k, keyCoverage):
+			var q coverageQuery
+			if err := json.Unmarshal(e.Value(), &q); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			if len(q.Attempts) == 0 {
+				return fmt.Errorf("%s: no attempt", k)
+			}
+			st.queries[q.Root.TraceID] = &q
 		case k == keyEmissions:
 			if err := json.Unmarshal(e.Value(), &st.emissions); err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 		}
 	}
-	m.kv, m.st = kv, st
+	m.kv, m.contention, m.st = kv, ckv, st
 	return nil
 }
 
@@ -297,6 +322,11 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			msg.NakWithDelay(time.Second)
 			return
 		}
+		if err := m.coverageEvent(ctx, e, msg.Subject()); err != nil {
+			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
+			msg.NakWithDelay(time.Second)
+			return
+		}
 	}
 	msg.Ack()
 }
@@ -366,9 +396,10 @@ func (m *monitor) claim(ctx context.Context, e *bus.Event, subject string) error
 	return nil
 }
 
-// tick is the role's cycle: it reads the head and the history, classifies the
-// closes whose grace_period has passed, closes the roots of the reviews that
-// closed and runs the emission queue.
+// tick is the role's cycle: it reads the head and the history, watches the
+// coverage leases, classifies the closes whose grace_period has passed, closes
+// the roots of the reviews and of the coverage questions that closed and runs
+// the emission queue.
 func (m *monitor) tick(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
@@ -379,9 +410,16 @@ func (m *monitor) tick(ctx context.Context) error {
 	m.leaseTTL.Store(int64(head.Duration("task_lease_ttl")))
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.params, m.version = ReadParams(head), head.ConfigVersion
+	m.params, m.version, m.head = ReadParams(head), head.ConfigVersion, head
 	if err := m.clock.follow(ctx, m.js); err != nil {
 		return err
+	}
+	// The coverage does not wait on the measurement, nor the measurement on it.
+	if err := m.watchCoverage(ctx, head); err != nil {
+		log.Printf("network_monitor: coverage: %v", err)
+	}
+	if err := m.settleCoverage(ctx); err != nil {
+		log.Printf("network_monitor: coverage: %v", err)
 	}
 	if err := m.classifyClean(ctx); err != nil {
 		return err
