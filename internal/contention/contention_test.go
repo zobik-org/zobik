@@ -82,32 +82,3 @@ func TestUncovered(t *testing.T) {
 		}
 	}
 }
-
-func TestMinusAndOverlaps(t *testing.T) {
-	const (
-		q1 = "4000000000000000"
-		q2 = "8000000000000000"
-		q3 = "c000000000000000"
-	)
-	grown := Range{q1, "ffffffffffffffff"}
-	got := grown.Minus([]Range{{q1, "7fffffffffffffff"}})
-	if len(got) != 1 || got[0] != (Range{q2, "ffffffffffffffff"}) {
-		t.Errorf("Minus = %v", got)
-	}
-	if got := grown.Minus([]Range{{q1, "ffffffffffffffff"}}); len(got) != 0 {
-		t.Errorf("Minus of a range held whole = %v", got)
-	}
-	wrap := Range{q3, "3fffffffffffffff"}
-	got = wrap.Minus([]Range{{"0000000000000000", "3fffffffffffffff"}})
-	if len(got) != 1 || got[0] != (Range{q3, "ffffffffffffffff"}) {
-		t.Errorf("Minus of a range that wraps = %v", got)
-	}
-	got = WholeRing.Minus([]Range{{q1, "7fffffffffffffff"}})
-	if len(got) != 1 || got[0] != (Range{q2, "3fffffffffffffff"}) {
-		t.Errorf("Minus leaving a stretch across the end = %v", got)
-	}
-	if !wrap.Overlaps(Range{"0000000000000000", "0000000000000001"}) || wrap.Overlaps(Range{q1, "bfffffffffffffff"}) ||
-		!(Range{"0000000000000000", "3fffffffffffffff"}).Overlaps(Range{"3fffffffffffffff", q2}) {
-		t.Error("Overlaps")
-	}
-}

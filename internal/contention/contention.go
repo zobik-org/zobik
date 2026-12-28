@@ -137,23 +137,6 @@ func complement(spans []span) []span {
 	return append(gaps, span{next, math.MaxUint64})
 }
 
-// intersect is what two sorted lists of disjoint spans share, sorted.
-func intersect(a, b []span) []span {
-	var out []span
-	for i, j := 0, 0; i < len(a) && j < len(b); {
-		from, to := max(a[i].from, b[j].from), min(a[i].to, b[j].to)
-		if from <= to {
-			out = append(out, span{from, to})
-		}
-		if a[i].to < b[j].to {
-			i++
-		} else {
-			j++
-		}
-	}
-	return out
-}
-
 // merged are the spans as ranges, sorted by where they start: a span that ends
 // at the end of the ring and one that starts at its beginning are one range
 // that wraps.
@@ -175,27 +158,6 @@ func merged(spans []span) []Range {
 // it starts, and one that crosses the end of the ring wrapped around it
 // (implementation §1.2.8). A malformed range covers nothing.
 func Uncovered(ranges []Range) []Range { return merged(complement(spansOf(ranges))) }
-
-// Minus are the stretches of r outside every range of by.
-func (r Range) Minus(by []Range) []Range {
-	return merged(intersect(normalized(spansOf([]Range{r})), complement(spansOf(by))))
-}
-
-// Within are the stretches of r inside o.
-func (r Range) Within(o Range) []Range {
-	return merged(intersect(normalized(spansOf([]Range{r})), normalized(spansOf([]Range{o}))))
-}
-
-// Merge joins the ranges into the stretches they cover together.
-func Merge(ranges []Range) []Range { return merged(normalized(spansOf(ranges))) }
-
-// Overlaps says whether the two ranges share a position.
-func (r Range) Overlaps(o Range) bool {
-	return len(intersect(normalized(spansOf([]Range{r})), normalized(spansOf([]Range{o})))) > 0
-}
-
-// normalized merges overlapping sorted spans into disjoint ones.
-func normalized(spans []span) []span { return complement(complement(spans)) }
 
 func hex16(p uint64) string { return fmt.Sprintf("%016x", p) }
 
@@ -334,26 +296,18 @@ func Leases(ctx context.Context, kv jetstream.KeyValue) ([]Range, error) {
 const RiskCoverageKey = "risk.coverage"
 
 // Risk is the value of risk:coverage (implementation §1.2.10): the question's
-// last attempt with its place in its lineage, as in Freeze; Requester, the
-// Network Monitor instance whose write opened it; Since, the oldest
-// expiry of its partitions; the Partitions it asks about, of which Added are
-// those whose notices it broadcasts, and Notified once they went out; Decision, the answer
-// or the silence once stamped; and Uncontained, the partitions an earlier
-// question of the key closed with run_uncontained, which are not asked about
-// again.
+// last attempt with its place in its lineage, as in Freeze; Since, when the
+// ring's coverage counted as lost; the Partitions it asks about; and Decision,
+// the answer or the silence once stamped.
 type Risk struct {
 	TaskID          string    `json:"task_id"`
-	Requester       string    `json:"requester"`
 	Attempts        int       `json:"attempts"`
 	PreviousAttempt string    `json:"previous_attempt,omitempty"`
 	FinalRound      bool      `json:"final_round,omitempty"`
 	Announced       bool      `json:"announced,omitempty"`
 	Since           time.Time `json:"since"`
 	Partitions      []Range   `json:"partitions"`
-	Added           []Range   `json:"added,omitempty"`
-	Notified        bool      `json:"notified,omitempty"`
 	Decision        string    `json:"decision,omitempty"`
-	Uncontained     []Range   `json:"uncontained,omitempty"`
 }
 
 // ReadRisk reads risk:coverage and the revision it was read at; without one it
