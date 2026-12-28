@@ -33,6 +33,9 @@ const (
 
 var coverageOptions = []string{decisionWait, decisionUncontained}
 
+// minCycle is the shortest wait between two reads of the coverage.
+const minCycle = 100 * time.Millisecond
+
 // keyCoverage prefixes the key of each root the role opened for a coverage
 // question, by its TraceID (implementation §1.2.8).
 const keyCoverage = "coverage_query."
@@ -74,6 +77,9 @@ type coverage struct {
 	total int
 	// renewed is the last write of risk:coverage.
 	renewed time.Time
+	// interval is the wait until the next read: a third of the key's lifetime
+	// when that is shorter than the cycle (implementation §1.2.8).
+	interval time.Duration
 }
 
 // reannounced are the re-announcements the role observed, in the order the
@@ -107,7 +113,7 @@ func coverageEventID(taskID, what string) string {
 // coverageLoop is the coverage's cycle: each second it reads the head and
 // watches the leases, and closes the roots of the questions that closed.
 func (m *monitor) coverageLoop(ctx context.Context, l *role.Loop) {
-	t := time.NewTicker(cycle)
+	t := time.NewTimer(cycle)
 	defer t.Stop()
 	for {
 		select {
@@ -118,6 +124,13 @@ func (m *monitor) coverageLoop(ctx context.Context, l *role.Loop) {
 			if err := m.coverageTick(ctx); err != nil {
 				log.Printf("network_monitor: coverage: %v", err)
 			}
+			m.cmu.Lock()
+			next := m.cov.interval
+			m.cmu.Unlock()
+			if next <= 0 {
+				next = cycle
+			}
+			t.Reset(next)
 		}
 	}
 }
@@ -155,7 +168,19 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if err != nil {
 		return err
 	}
-	m.reann.trim(now, ttl, r)
+	m.cov.interval = cycle
+	// The evidence is kept back to the since of the question read, or of the
+	// one these parts would open.
+	since := time.Time{}
+	if r != nil {
+		since = r.Since
+	}
+	for _, p := range lost {
+		if since.IsZero() || p.expiry.Before(since) {
+			since = p.expiry
+		}
+	}
+	m.reann.trim(now, ttl, since)
 	if err := m.sweep(ctx, r); err != nil {
 		return err
 	}
@@ -210,7 +235,11 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if st, err := m.contention.Status(ctx); err == nil && st.TTL() > 0 && st.TTL() < every {
 		every = st.TTL()
 	}
-	// A lifetime shorter than three cycles is renewed on every cycle.
+	// A lifetime shorter than three cycles shortens the cycle to a third of
+	// it, and is renewed on every cycle.
+	if every/3 < cycle {
+		m.cov.interval = max(every/3, minCycle)
+	}
 	if every/3 >= cycle && now.Sub(m.cov.renewed) < every/3 {
 		return nil
 	}
@@ -335,11 +364,11 @@ func (c *reannounced) observe(seq uint64, stored time.Time, e *bus.Event) {
 
 // trim keeps the re-announcements a question can still count: those of the
 // last two lifetimes, where the expiry of a lease that has just disappeared
-// falls, and those since the open question's since.
-func (c *reannounced) trim(now time.Time, ttl time.Duration, r *contention.Risk) {
+// falls, and those since since, the open question's or the one about to open.
+func (c *reannounced) trim(now time.Time, ttl time.Duration, since time.Time) {
 	from := now.Add(-2 * ttl)
-	if r != nil && r.Since.Before(from) {
-		from = r.Since
+	if !since.IsZero() && since.Before(from) {
+		from = since
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -590,7 +619,10 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			decision := d.Decision
 			// A decision outside the options is silence (architecture §3.5.2).
 			if !slices.Contains(coverageOptions, decision) {
-				decision = decisionWait
+				if err := m.silence(ctx, *r, rev); err != nil {
+					return err
+				}
+				break
 			}
 			if err := m.stamp(ctx, *r, rev, decision); err != nil {
 				return err
