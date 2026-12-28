@@ -235,12 +235,12 @@ func (m *monitor) load(ctx context.Context) error {
 			}
 			st.reviews[r.TaskID] = &r
 		case strings.HasPrefix(k, keyCoverage):
+			// A root that does not decode, whoever opened it, is let be: it
+			// does not stop this instance.
 			var q coverageQuery
-			if err := json.Unmarshal(e.Value(), &q); err != nil {
-				return fmt.Errorf("%s: %w", k, err)
-			}
-			if len(q.Attempts) == 0 {
-				return fmt.Errorf("%s: no attempt", k)
+			if err := json.Unmarshal(e.Value(), &q); err != nil || len(q.Attempts) == 0 {
+				log.Printf("network_monitor: %s: not a root: skipped", k)
+				continue
 			}
 			if q.Owner != m.id {
 				continue

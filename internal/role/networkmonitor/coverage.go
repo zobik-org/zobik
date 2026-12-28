@@ -253,11 +253,12 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		if r.Decision == decisionUncontained {
 			previous, uncontained = nil, named
 		}
-		return m.openQuestion(ctx, head, previous, uncontained, added, rev)
+		previous, carried := unannounced(r, previous)
+		return m.openQuestion(ctx, head, previous, uncontained, slices.Concat(added, carried), rev)
 	}
 	// The write is the election: only the instance that opened the question
 	// asks it (architecture §3.15.7).
-	if !r.Announced && r.Requester == m.id {
+	if !r.Announced && r.Decision == "" && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
 	}
 	// The key lives the bucket's lifetime, which the Tracing Collector sets
@@ -320,8 +321,8 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 			return err
 		}
 	}
-	// Their notices already went out.
-	previous := still(r, gaps, lost)
+	// Their notices went out with the question, if it did.
+	previous, carried := unannounced(r, still(r, gaps, lost))
 	held := slices.Concat(r.Uncontained, r.Partitions)
 	var added []stretch
 	for _, p := range lost {
@@ -329,6 +330,7 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 			added = append(added, stretch{Range: part, expiry: p.expiry})
 		}
 	}
+	added = append(added, carried...)
 	if len(previous) > 0 || len(added) > 0 {
 		return m.openQuestion(ctx, head, previous, r.Uncontained, added, rev)
 	}
@@ -375,6 +377,26 @@ func still(r *contention.Risk, gaps []contention.Range, lost []stretch) []stretc
 		}
 	}
 	return out
+}
+
+// unannounced splits the parts a key still holds: those whose notices did not go
+// out, because its question was not announced, are carried as added, so the
+// new question broadcasts them (implementation §1.2.8).
+func unannounced(r *contention.Risk, parts []stretch) (previous, carried []stretch) {
+	if r.Announced {
+		return parts, nil
+	}
+	for _, p := range parts {
+		for _, in := range r.Added {
+			for _, x := range p.Within(in) {
+				carried = append(carried, stretch{Range: x, expiry: p.expiry})
+			}
+		}
+		for _, x := range p.Minus(r.Added) {
+			previous = append(previous, stretch{Range: x, expiry: p.expiry})
+		}
+	}
+	return previous, carried
 }
 
 // sweep ends the roots whose last attempt did not go out and that the key no
@@ -751,6 +773,11 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 		case bus.TypeCompleted:
 			if q.Assignees[e.Subject] != e.Source {
 				log.Printf("network_monitor: %s on %s comes from %s, which holds no award of it: discarded", e.Type, e.Subject, e.Source)
+				// An answer to an attempt whose award the role never recorded
+				// may be the real one: the question is asked again.
+				if q.Assignees[e.Subject] == "" {
+					m.reask.Store(true)
+				}
 				return nil
 			}
 			var d struct {
@@ -830,7 +857,8 @@ func (m *monitor) nextAttempt(ctx context.Context, q *coverageQuery, r contentio
 // names is not asked about again while the key lives (implementation §1.2.8).
 // With run_uncontained, that is all the role does (architecture §3.15.7).
 func (m *monitor) stamp(ctx context.Context, r contention.Risk, rev uint64, decision string) error {
-	r.Decision = decision
+	// A question with a close went out.
+	r.Decision, r.Announced = decision, true
 	value, _ := json.Marshal(r)
 	if _, err := m.contention.Update(ctx, contention.RiskCoverageKey, value, rev); err != nil {
 		return err
