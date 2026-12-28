@@ -329,9 +329,9 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 		}
 		// Retried in place, as the aggregate is: a later event of the same
 		// question, such as its answer after its award, needs this one
-		// applied. An error that outlasts the retries is let go, so it does
+		// applied. An error that retrying does not clear is let go, so it does
 		// not hold the family back.
-		for try := 1; ; try++ {
+		for {
 			err := m.coverageEvent(ctx, e, msg.Subject())
 			if err == nil {
 				break
@@ -340,7 +340,8 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 				return
 			}
 			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
-			if try == coverageRetries {
+			var p permanent
+			if errors.As(err, &p) {
 				break
 			}
 			select {

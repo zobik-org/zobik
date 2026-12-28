@@ -37,9 +37,11 @@ var coverageOptions = []string{decisionWait, decisionUncontained}
 // question, by its TraceID (implementation §1.2.8).
 const keyCoverage = "coverage_query."
 
-// coverageRetries bounds how many times an event of a coverage question is
-// retried before it is let go.
-const coverageRetries = 30
+// permanent is an error that retrying does not clear: a value that does not
+// decode, or a payload its schema rejects.
+type permanent struct{ error }
+
+func (p permanent) Unwrap() error { return p.error }
 
 // maxReannouncements bounds the re-announcements the role keeps for the
 // evidence: past it, the oldest go, and the count is a floor.
@@ -428,13 +430,13 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 	}
 	e, err := bus.NewEvent(bus.TypeAnnounced, m.id, r.TaskID, data)
 	if err != nil {
-		return err
+		return permanent{err}
 	}
 	e.ID = coverageEventID(r.TaskID, "announce")
 	q.Root.Announce(e)
 	// The role validates what it assembles (implementation §10.2).
 	if err := e.ValidateTopic(); err != nil {
-		return err
+		return permanent{err}
 	}
 	if err := bus.Publish(ctx, m.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
 		return err
@@ -456,11 +458,11 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 			// A notice has network scope and belongs to no trace (architecture §3.15.7).
 			ne, err := bus.NewEvent(bus.TypeNotice, m.id, key, map[string]any{"topic": topicNetworkRisk, "kind": kindCoverageLost, "details": nd})
 			if err != nil {
-				return err
+				return permanent{err}
 			}
 			ne.ID = coverageEventID(r.TaskID, "notice:"+key)
 			if err := ne.ValidateTopic(); err != nil {
-				return err
+				return permanent{err}
 			}
 			if err := bus.Publish(ctx, m.js, bus.SubjectNotice(topicNetworkRisk), ne); err != nil {
 				return err
@@ -527,6 +529,11 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 	ctx, cancel := context.WithTimeout(ctx, opTimeout)
 	defer cancel()
 	r, rev, err := contention.ReadRisk(ctx, m.contention)
+	var syntax *json.SyntaxError
+	var typ *json.UnmarshalTypeError
+	if errors.As(err, &syntax) || errors.As(err, &typ) {
+		return permanent{err}
+	}
 	if err != nil {
 		return err
 	}
