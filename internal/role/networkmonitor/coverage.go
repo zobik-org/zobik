@@ -390,7 +390,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 	}
 	r := contention.Risk{
 		TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since,
-		Partitions: slices.Concat(previous, contention.Merge(news)), Added: contention.Merge(news), Uncontained: slices.Clone(uncontained),
+		Partitions: contention.Merge(slices.Concat(previous, news)), Added: contention.Merge(news), Uncontained: slices.Clone(uncontained),
 	}
 	value, _ := json.Marshal(r)
 	var err error
@@ -597,13 +597,13 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			}
 		case bus.TypeAborted:
 			log.Printf("network_monitor: the coverage question %s was aborted: wait", e.Subject)
-			if err := m.stamp(ctx, *r, rev, decisionWait); err != nil {
+			if err := m.silence(ctx, *r, rev); err != nil {
 				return err
 			}
 		case bus.TypeFailed:
 			if r.FinalRound {
 				log.Printf("network_monitor: the coverage question %s closed its final round without an answer: wait", e.Subject)
-				if err := m.stamp(ctx, *r, rev, decisionWait); err != nil {
+				if err := m.silence(ctx, *r, rev); err != nil {
 					return err
 				}
 				break
@@ -658,6 +658,29 @@ func (m *monitor) stamp(ctx context.Context, r contention.Risk, rev uint64, deci
 	}
 	log.Printf("network_monitor: the coverage question %s closed with %s", r.TaskID, decision)
 	return nil
+}
+
+// silence stamps wait on a question that got no human answer and broadcasts
+// it: one notice on network_risk per partition it asked about, with the
+// outcome, before the stamp, so an event applied again publishes them again
+// and the stream deduplicates them (architecture §3.15.7).
+func (m *monitor) silence(ctx context.Context, r contention.Risk, rev uint64) error {
+	for _, p := range r.Partitions {
+		key := contention.CoverageKey(p)
+		ne, err := bus.NewEvent(bus.TypeNotice, m.id, key, map[string]any{"topic": topicNetworkRisk, "kind": kindCoverageLost,
+			"details": map[string]any{"task_id": r.TaskID, "partition": p, "outcome": decisionWait}})
+		if err != nil {
+			return permanent{err}
+		}
+		ne.ID = coverageEventID(r.TaskID, "silence:"+key)
+		if err := ne.ValidateTopic(); err != nil {
+			return permanent{err}
+		}
+		if err := bus.Publish(ctx, m.js, bus.SubjectNotice(topicNetworkRisk), ne); err != nil {
+			return err
+		}
+	}
+	return m.stamp(ctx, r, rev, decisionWait)
 }
 
 // settleCoverage closes the root of every coverage question whose last attempt

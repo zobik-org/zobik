@@ -202,6 +202,7 @@ func TestCoverageSilence(t *testing.T) {
 	nm := o.ID("network_monitor")
 	asked := o.Tap(bus.SubjectAnnounced(topicOperator))
 	roots := o.Tap(bus.SubjectTerminal(bus.TypeCompleted, nm, topicOperator))
+	notices := o.Tap(bus.SubjectNotice("network_risk"))
 	e, _ := question(t, asked, 5*time.Second)
 	if e == nil {
 		t.Fatal("no question")
@@ -233,6 +234,23 @@ func TestCoverageSilence(t *testing.T) {
 		return r != nil && r.Decision == "wait"
 	})
 	waitRoot(t, roots, trace)
+	// The silence is broadcast (architecture §3.15.7).
+	for deadline := time.After(5 * time.Second); ; {
+		select {
+		case m := <-notices:
+			var n struct {
+				Data struct {
+					Details map[string]any `json:"details"`
+				} `json:"data"`
+			}
+			json.Unmarshal(m.Data, &n)
+			if n.Data.Details["outcome"] == "wait" && n.Data.Details["task_id"] == previous {
+				return
+			}
+		case <-deadline:
+			t.Fatal("the silence was not broadcast")
+		}
+	}
 }
 
 func waitRoot(t *testing.T, roots chan *nats.Msg, trace string) {
@@ -252,7 +270,8 @@ func waitRoot(t *testing.T, roots chan *nats.Msg, trace string) {
 }
 
 // A stretch that grows over a partition the key does not name asks again,
-// about all of them, and the notices go out for the added part only
+// about all of them, neighbors joined, and the notices go out for the added
+// part only
 // (implementation §1.2.8).
 func TestCoverageGrows(t *testing.T) {
 	o := newObserverWith(t, map[string]any{"coverage_lease_ttl": 1500})
@@ -324,7 +343,9 @@ func TestCoverageGrows(t *testing.T) {
 		t.Fatal("no question about the partition added")
 	}
 	p := d2["details"].(map[string]any)["partitions"].([]any)
-	if len(p) != 2 || p[0].(map[string]any)["from"] != b.From || p[1].(map[string]any)["from"] != c.From {
+	// Neighbors read as one partition, which partitions_total counts once.
+	if len(p) != 1 || p[0].(map[string]any)["from"] != b.From || p[0].(map[string]any)["to"] != c.To ||
+		d2["details"].(map[string]any)["partitions_total"] != 2.0 {
 		t.Errorf("the second question %v", d2["details"])
 	}
 	if got := notified(); len(got) != 1 || got[0] != contention.CoverageKey(c) {
