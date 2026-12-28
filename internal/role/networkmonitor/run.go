@@ -242,6 +242,9 @@ func (m *monitor) load(ctx context.Context) error {
 			if len(q.Attempts) == 0 {
 				return fmt.Errorf("%s: no attempt", k)
 			}
+			if q.Owner != m.id {
+				continue
+			}
 			queries[q.Root.TraceID] = &q
 		case k == keyEmissions:
 			if err := json.Unmarshal(e.Value(), &st.emissions); err != nil {

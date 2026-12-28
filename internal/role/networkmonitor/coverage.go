@@ -64,6 +64,9 @@ const maxReannouncements = 100_000
 // go out receives no close. Closed is its last attempt's close with no attempt
 // after it: what is left is closing the root.
 type coverageQuery struct {
+	// Owner is the instance that opened the root, the only one that touches
+	// it in the bucket the instances share.
+	Owner     string            `json:"owner"`
 	Root      claim.Root        `json:"root"`
 	Attempts  []string          `json:"attempts"`
 	Assignees map[string]string `json:"assignees,omitempty"`
@@ -317,25 +320,28 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 	}
 	// What the partitions asked about still hold without coverage stays
 	// lost, from the question's since, even to a memory of the leases that
-	// has just started.
-	var added []stretch
+	// has just started; their notices already went out.
+	var previous []contention.Range
+	since := time.Time{}
 	for _, p := range r.Partitions {
 		for _, g := range gaps {
 			for _, part := range p.Within(g) {
-				for _, rest := range part.Minus(r.Uncontained) {
-					added = append(added, stretch{Range: rest, expiry: r.Since})
-				}
+				previous = append(previous, part.Minus(r.Uncontained)...)
 			}
 		}
 	}
+	if len(previous) > 0 {
+		since = r.Since
+	}
 	held := slices.Concat(r.Uncontained, r.Partitions)
+	var added []stretch
 	for _, p := range lost {
 		for _, part := range p.Minus(held) {
 			added = append(added, stretch{Range: part, expiry: p.expiry})
 		}
 	}
-	if len(added) > 0 {
-		return m.openQuestion(ctx, head, nil, r.Uncontained, added, time.Time{}, rev)
+	if len(previous) > 0 || len(added) > 0 {
+		return m.openQuestion(ctx, head, previous, r.Uncontained, added, since, rev)
 	}
 	if len(r.Uncontained) == 0 {
 		if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -515,7 +521,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 			since = p.expiry
 		}
 	}
-	q := &coverageQuery{Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{uuid.NewString()}}
+	q := &coverageQuery{Owner: m.id, Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{uuid.NewString()}}
 	if err := m.putQuery(ctx, q); err != nil {
 		return err
 	}
@@ -569,7 +575,7 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 			return err
 		}
 	default:
-		q = &coverageQuery{Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{r.TaskID}}
+		q = &coverageQuery{Owner: m.id, Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{r.TaskID}}
 		if err := m.putQuery(ctx, q); err != nil {
 			return err
 		}
