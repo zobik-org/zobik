@@ -85,6 +85,10 @@ type coverage struct {
 	total int
 	// renewed is the last write of risk:coverage.
 	renewed time.Time
+	// seenRev is the revision of risk:coverage this instance last read, and
+	// seenAt when it first read it, by its own clock.
+	seenRev uint64
+	seenAt  time.Time
 	// interval is the wait until the next read: a third of the key's lifetime
 	// when that is shorter than the cycle (implementation §1.2.8).
 	interval time.Duration
@@ -205,7 +209,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		return err
 	}
 	if reask && r != nil && r.Decision == "" && r.Requester == m.id {
-		if err := m.reaskQuestion(ctx, head, r, rev, lost); err != nil {
+		if err := m.reaskQuestion(ctx, head, r, rev, lost, gaps); err != nil {
 			m.reask.Store(true)
 			return err
 		}
@@ -258,13 +262,18 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		every = st.TTL()
 	}
 	// Only the instance that opened an open question can carry it on, and it
-	// rewrites the key every third of its lifetime: a key it left for two
-	// thirds is gone with it, and whoever reads it asks again.
+	// rewrites the key every third of its lifetime: a key this instance sees
+	// unchanged for two thirds, by its own clock, is gone with it, and it asks
+	// again.
 	if r.Requester != m.id && r.Decision == "" {
-		if now.Sub(r.Written) < every*2/3 {
+		if m.cov.seenRev != rev {
+			m.cov.seenRev, m.cov.seenAt = rev, now
 			return nil
 		}
-		return m.reaskQuestion(ctx, head, r, rev, lost)
+		if now.Sub(m.cov.seenAt) < every*2/3 {
+			return nil
+		}
+		return m.reaskQuestion(ctx, head, r, rev, lost, gaps)
 	}
 	// A lifetime shorter than three cycles shortens the cycle to a third of
 	// it, and is renewed on every cycle.
@@ -287,11 +296,12 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 
 // reaskQuestion replaces an open question nobody will carry on: its close
 // may have been missed, or the instance that opened it is gone. Over the
-// revision read, the key gets a new question over the lost parts outside the
-// partitions settled with run_uncontained, which it keeps apart; with nothing
-// left to ask it keeps only those, stamped, or goes. An answer to the old
-// question finds another key and is discarded (implementation §1.2.8).
-func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, r *contention.Risk, rev uint64, lost []stretch) error {
+// revision read, the key gets a new question over what its partitions still
+// hold without coverage and the lost parts, outside the partitions settled
+// with run_uncontained, which it keeps apart; with nothing left to ask it
+// keeps only those, stamped, or goes. An answer to the old question finds
+// another key and is discarded (implementation §1.2.8).
+func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, r *contention.Risk, rev uint64, lost []stretch, gaps []contention.Range) error {
 	log.Printf("network_monitor: the coverage question %s is carried on by nobody: asking again", r.TaskID)
 	// A root that announced nothing is dropped, as in the sweep.
 	if q := m.queryOf(r.TaskID); q != nil && !q.Announced {
@@ -305,9 +315,22 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 			return err
 		}
 	}
+	// What the partitions asked about still hold without coverage stays
+	// lost, from the question's since, even to a memory of the leases that
+	// has just started.
 	var added []stretch
+	for _, p := range r.Partitions {
+		for _, g := range gaps {
+			for _, part := range p.Within(g) {
+				for _, rest := range part.Minus(r.Uncontained) {
+					added = append(added, stretch{Range: rest, expiry: r.Since})
+				}
+			}
+		}
+	}
+	held := slices.Concat(r.Uncontained, r.Partitions)
 	for _, p := range lost {
-		for _, part := range p.Minus(r.Uncontained) {
+		for _, part := range p.Minus(held) {
 			added = append(added, stretch{Range: part, expiry: p.expiry})
 		}
 	}
