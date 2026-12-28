@@ -44,11 +44,17 @@ type observer struct {
 }
 
 func newObserver(t *testing.T, nodes ...string) *observer {
+	return newObserverWith(t, nil, nodes...)
+}
+
+// newObserverWith is newObserver with values set over its configuration.
+func newObserverWith(t *testing.T, values map[string]any, nodes ...string) *observer {
 	n := testnet.New(t, func(v globalconfig.Values) {
 		testnet.Set(v, map[string]any{
 			"network_admission": "open", "grace_period": 300,
 			"quality_window": 8, "min_observations": 2, "usage_window": 3,
 		})
+		testnet.Set(v, values)
 	})
 	o := &observer{Net: n, js: n.JetStream(n.Conn(bus.PublishScope.Role, nil)), changed: make(chan struct{}, 8), kills: make(chan string, 8)}
 	for _, id := range nodes {

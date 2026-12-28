@@ -61,12 +61,15 @@ type state struct {
 }
 
 type monitor struct {
-	id       string
-	js       jetstream.JetStream
-	kv       jetstream.KeyValue
-	o        Options
-	claimant *claim.Claimant
-	context  contextv1.ContextStoreClient
+	id string
+	js jetstream.JetStream
+	kv jetstream.KeyValue
+	// contention is the Contention Registry's bucket of the coverage leases and
+	// risk:coverage (implementation §1.2.10).
+	contention jetstream.KeyValue
+	o          Options
+	claimant   *claim.Claimant
+	context    contextv1.ContextStoreClient
 	// leaseTTL is task_lease_ttl as of the last head read, in nanoseconds.
 	leaseTTL  atomic.Int64
 	answering sync.WaitGroup
@@ -78,6 +81,20 @@ type monitor struct {
 	// (architecture §3.5.1).
 	version string
 	clock   admission
+	// cmu guards the coverage, which runs on a cycle of its own so that
+	// neither it nor the measurement waits on the other's I/O: what the role
+	// keeps of the leases, the roots of its coverage questions by TraceID, and
+	// the head as of the coverage's last read (implementation §1.2.8).
+	cmu     sync.Mutex
+	cov     coverage
+	queries map[string]*coverageQuery
+	head    *globalconfig.Record
+	// reann are the re-announcements the role observed, for the evidence.
+	reann reannounced
+	// reask says that the close of the open coverage question may have been
+	// missed: an observation gap in the task family, or a close not applied
+	// after retrying (implementation §1.2.8).
+	reask atomic.Bool
 	// read is, per family, the server's time before which every stored event
 	// has been applied.
 	read map[string]time.Time
@@ -90,7 +107,9 @@ type monitor struct {
 // of the roster (architecture §3.12.1, §3.12.2), emits node_review through its
 // emission queue (architecture §3.12.3, implementation §5), and answers
 // node_query: the census from the Active Node Registry, the point form from
-// its aggregate (architecture §3.12.3). It is ready
+// its aggregate (architecture §3.12.3). It also watches the coverage leases and
+// asks the operator about a partition without coverage (architecture §3.15.7,
+// implementation §1.2.8). It is ready
 // once it reads the Global Configuration and its history, binds its consumers,
 // loads its aggregate and reads the roster.
 func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error {
@@ -115,7 +134,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	}
 	defer conn.Close()
 	m := &monitor{
-		id: rt.ID, js: js, o: o,
+		id: rt.ID, js: js, o: o, head: head,
 		claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic),
 		context:  contextv1.NewContextStoreClient(conn),
 		params:   ReadParams(head),
@@ -144,6 +163,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	if o.Watch != nil {
 		workers.Go(func() { m.watch(ctx) })
 	}
+	workers.Go(func() { m.coverageLoop(ctx, rt.Loop("coverage", time.Minute)) })
 	rt.SetReady(true)
 
 	t := time.NewTicker(cycle)
@@ -167,7 +187,12 @@ func (m *monitor) load(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	ckv, err := m.js.KeyValue(ctx, bus.BucketContention)
+	if err != nil {
+		return err
+	}
 	st := state{self: m.id, nodes: map[string]*Aggregate{}, marks: map[string]mark{}, reviews: map[string]*Review{}}
+	queries := map[string]*coverageQuery{}
 	lister, err := kv.ListKeys(ctx)
 	if err != nil {
 		return err
@@ -209,13 +234,21 @@ func (m *monitor) load(ctx context.Context) error {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 			st.reviews[r.TaskID] = &r
+		case strings.HasPrefix(k, keyCoverage):
+			// A root that does not decode is let be: it does not stop the role.
+			var q coverageQuery
+			if err := json.Unmarshal(e.Value(), &q); err != nil || len(q.Attempts) == 0 {
+				log.Printf("network_monitor: %s: not a root: skipped", k)
+				continue
+			}
+			queries[q.Root.TraceID] = &q
 		case k == keyEmissions:
 			if err := json.Unmarshal(e.Value(), &st.emissions); err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 		}
 	}
-	m.kv, m.st = kv, st
+	m.kv, m.contention, m.st, m.queries = kv, ckv, st, queries
 	return nil
 }
 
@@ -297,6 +330,34 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			msg.NakWithDelay(time.Second)
 			return
 		}
+		// Retried in place: a later event of the same question, such as its
+		// answer after its award, needs this one applied. One the retries do
+		// not apply within coverageRetryFor is let go, so the contention bucket
+		// does not hold the family back, and the open question is asked again
+		// (implementation §1.2.8); an error that retrying does not clear is let
+		// go at once.
+		until := time.Now().Add(coverageRetryFor)
+		for {
+			err := m.coverageEvent(ctx, e, msg.Subject())
+			if err == nil {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("network_monitor: the coverage question %s: %v", e.Subject, err)
+			var p permanent
+			if errors.As(err, &p) || time.Now().Add(time.Second).After(until) {
+				m.reask.Store(true)
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+				l.Mark()
+			}
+		}
 	}
 	msg.Ack()
 }
@@ -306,6 +367,7 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored time.Time, e *bus.Event, subject string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	gap := family == "task" && m.st.marks[family].Seq != 0 && seq > m.st.marks[family].Seq+1
 	d := m.st.observe(family, seq, stored, e, subject, m.params)
 	for id, a := range d.nodes {
 		a.Applied[family] = seq
@@ -332,6 +394,12 @@ func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored t
 		m.st.reviews[id] = r
 	}
 	m.st.marks[family] = mk
+	if family == "task" {
+		m.reann.observe(seq, stored, e)
+	}
+	if gap {
+		m.reask.Store(true)
+	}
 	return nil
 }
 
