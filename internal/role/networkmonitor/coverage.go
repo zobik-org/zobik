@@ -70,6 +70,8 @@ type coverageQuery struct {
 	Root      claim.Root        `json:"root"`
 	Attempts  []string          `json:"attempts"`
 	Assignees map[string]string `json:"assignees,omitempty"`
+	// Announced says that an attempt of the root may have gone out, and
+	// LastOut that its last one may have.
 	Announced bool              `json:"announced,omitempty"`
 	LastOut   bool              `json:"last_out,omitempty"`
 	Closed    bool              `json:"closed,omitempty"`
@@ -92,7 +94,7 @@ type coverage struct {
 	// seenAt when it first read it, by its own clock.
 	seenRev uint64
 	seenAt  time.Time
-	// interval is the wait until the next read: a third of the key's lifetime
+	// interval is the wait until the next read: a sixth of the key's lifetime
 	// when that is shorter than the cycle (implementation §1.2.8).
 	interval time.Duration
 }
@@ -193,7 +195,16 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if err != nil {
 		return err
 	}
-	m.cov.interval = cycle
+	// The key lives the bucket's lifetime, which the Tracing Collector sets
+	// (implementation §1.2.10): the renewal follows the shorter of the two,
+	// and the cycle is never longer than a sixth of it, so a renewal due at a
+	// third lands before half of it, well before the two thirds after which
+	// another instance takes the question over.
+	every := ttl
+	if st, err := m.contention.Status(ctx); err == nil && st.TTL() > 0 && st.TTL() < every {
+		every = st.TTL()
+	}
+	m.cov.interval = min(cycle, max(every/6, minCycle))
 	// The evidence is kept back to the since of the question read, or of the
 	// one these parts would open.
 	since := time.Time{}
@@ -261,12 +272,6 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if !r.Announced && r.Decision == "" && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
 	}
-	// The key lives the bucket's lifetime, which the Tracing Collector sets
-	// (implementation §1.2.10): the renewal follows the shorter of the two.
-	every := ttl
-	if st, err := m.contention.Status(ctx); err == nil && st.TTL() > 0 && st.TTL() < every {
-		every = st.TTL()
-	}
 	// Only the instance that opened an open question can carry it on, and it
 	// rewrites the key every third of its lifetime: a key this instance sees
 	// unchanged for two thirds, by its own clock, is gone with it, and it asks
@@ -281,12 +286,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 		return m.reaskQuestion(ctx, head, r, rev, lost, gaps)
 	}
-	// A lifetime shorter than three cycles shortens the cycle to a third of
-	// it, and is renewed on every cycle.
-	if every/3 < cycle {
-		m.cov.interval = max(every/3, minCycle)
-	}
-	if every/3 >= cycle && now.Sub(m.cov.renewed) < every/3 {
+	if now.Sub(m.cov.renewed) < every/3 {
 		return nil
 	}
 	value, _ := json.Marshal(r)
@@ -660,15 +660,17 @@ func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contenti
 	if err := e.ValidateTopic(); err != nil {
 		return permanent{err}
 	}
-	if err := bus.Publish(ctx, m.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
-		return err
-	}
+	// The root records the attempt as gone out before it may go: a root
+	// whose announcement may have gone out is closed, never dropped.
 	if !q.Announced || !q.LastOut {
 		c := q.clone()
 		c.Announced, c.LastOut = true, true
 		if err := m.putQuery(ctx, c); err != nil {
 			return err
 		}
+	}
+	if err := bus.Publish(ctx, m.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
+		return err
 	}
 	if r.Attempts == 1 {
 		for _, p := range r.Added {
