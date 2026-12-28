@@ -36,9 +36,13 @@ var coverageOptions = []string{decisionWait, decisionUncontained}
 // minCycle is the shortest wait between two reads of the coverage.
 const minCycle = 100 * time.Millisecond
 
-// coverageRetries are the tries a close of a coverage question gets before it
-// is let go and the question asked again.
-const coverageRetries = 10
+// A close of a coverage question is retried for coverageRetryFor, under the
+// consumer's acknowledgement wait, each try within coverageTry, before it is
+// let go and the question asked again.
+const (
+	coverageRetryFor = 10 * time.Second
+	coverageTry      = 3 * time.Second
+)
 
 // keyCoverage prefixes the key of each root the role opened for a coverage
 // question, by its TraceID (implementation §1.2.8).
@@ -185,10 +189,13 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 	}
 	m.reann.trim(now, ttl, since)
-	if r != nil && r.Decision == "" && r.Requester == m.id && m.reask.Load() {
-		return m.reaskQuestion(ctx, r, rev)
+	if m.reask.Swap(false) && r != nil && r.Decision == "" && r.Requester == m.id {
+		if err := m.reaskQuestion(ctx, r, rev); err != nil {
+			m.reask.Store(true)
+			return err
+		}
+		return nil
 	}
-	m.reask.Store(false)
 	if err := m.sweep(ctx, r); err != nil {
 		return err
 	}
@@ -276,7 +283,6 @@ func (m *monitor) reaskQuestion(ctx context.Context, r *contention.Risk, rev uin
 			return err
 		}
 	}
-	m.reask.Store(false)
 	return nil
 }
 

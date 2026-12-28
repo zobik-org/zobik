@@ -333,11 +333,15 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 		}
 		// Retried in place: a later event of the same question, such as its
 		// answer after its award, needs this one applied. One the retries do
-		// not apply is let go, so the contention bucket does not hold the
-		// family back, and the open question is asked again (implementation
-		// §1.2.8); an error that retrying does not clear is let go at once.
-		for try := 1; ; try++ {
-			err := m.coverageEvent(ctx, e, msg.Subject())
+		// not apply within coverageRetryFor is let go, so the contention bucket
+		// does not hold the family back, and the open question is asked again
+		// (implementation §1.2.8); an error that retrying does not clear is let
+		// go at once.
+		until := time.Now().Add(coverageRetryFor)
+		for {
+			tctx, cancel := context.WithTimeout(ctx, coverageTry)
+			err := m.coverageEvent(tctx, e, msg.Subject())
+			cancel()
 			if err == nil {
 				break
 			}
@@ -349,7 +353,7 @@ func (m *monitor) handle(ctx context.Context, l *role.Loop, family string, msg j
 			if errors.As(err, &p) {
 				break
 			}
-			if try == coverageRetries {
+			if time.Now().Add(time.Second).After(until) {
 				m.reask.Store(true)
 				break
 			}
