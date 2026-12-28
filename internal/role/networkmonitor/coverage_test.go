@@ -121,9 +121,10 @@ func TestCoverageLost(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("no notice")
 	}
-	if r := o.risk(); r == nil || r.TaskID != e.Subject || !r.Announced {
-		t.Fatalf("risk:coverage %+v", r)
-	}
+	o.eventually("risk:coverage does not hold the question", 3*time.Second, func() bool {
+		r := o.risk()
+		return r != nil && r.TaskID == e.Subject && r.Announced
+	})
 	if e, d := question(t, asked, 3*time.Second); e != nil {
 		t.Fatalf("asked again: %v", d)
 	}
@@ -247,5 +248,86 @@ func waitRoot(t *testing.T, roots chan *nats.Msg, trace string) {
 		case <-deadline:
 			t.Fatal("the question's root did not close")
 		}
+	}
+}
+
+// A stretch that grows over a partition the key does not name asks again,
+// about all of them, and the notices go out for the added part only
+// (implementation §1.2.8).
+func TestCoverageGrows(t *testing.T) {
+	o := newObserverWith(t, map[string]any{"coverage_lease_ttl": 1500})
+	kv := o.leases()
+	a := contention.Range{From: "0000000000000000", To: "3fffffffffffffff"}
+	b := contention.Range{From: "4000000000000000", To: "7fffffffffffffff"}
+	c := contention.Range{From: "8000000000000000", To: "ffffffffffffffff"}
+	for _, r := range []contention.Range{a, b, c} {
+		value, _ := json.Marshal(r)
+		if _, err := kv.Put(o.Ctx, contention.CoverageKey(r), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := o.Tap(bus.SubjectAnnounced(topicOperator))
+	notices := o.Tap(bus.SubjectNotice("network_risk"))
+	time.Sleep(1500 * time.Millisecond)
+	renew := func(stop chan struct{}, rs ...contention.Range) {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(300 * time.Millisecond):
+				for _, r := range rs {
+					value, _ := json.Marshal(r)
+					kv.Put(o.Ctx, contention.CoverageKey(r), value)
+				}
+			}
+		}
+	}
+	notified := func() []string {
+		var out []string
+		for deadline := time.After(2 * time.Second); ; {
+			select {
+			case m := <-notices:
+				var n bus.Event
+				json.Unmarshal(m.Data, &n)
+				out = append(out, n.Subject)
+			case <-deadline:
+				return out
+			}
+		}
+	}
+
+	stopA := make(chan struct{})
+	defer close(stopA)
+	go renew(stopA, a)
+	kv.Delete(o.Ctx, contention.CoverageKey(b))
+	kv.Delete(o.Ctx, contention.CoverageKey(c))
+	value, _ := json.Marshal(c)
+	kv.Put(o.Ctx, contention.CoverageKey(c), value)
+	stopC := make(chan struct{})
+	go renew(stopC, c)
+	e, d := question(t, asked, 5*time.Second)
+	if e == nil {
+		t.Fatal("no question")
+	}
+	if p := d["details"].(map[string]any)["partitions"].([]any); len(p) != 1 || p[0].(map[string]any)["from"] != b.From ||
+		d["details"].(map[string]any)["partitions_total"] != 3.0 {
+		t.Fatalf("the first question %v", d["details"])
+	}
+	if got := notified(); len(got) != 1 || got[0] != contention.CoverageKey(b) {
+		t.Fatalf("the first notices %v", got)
+	}
+
+	close(stopC)
+	kv.Delete(o.Ctx, contention.CoverageKey(c))
+	e2, d2 := question(t, asked, 5*time.Second)
+	if e2 == nil || e2.Subject == e.Subject {
+		t.Fatal("no question about the partition added")
+	}
+	p := d2["details"].(map[string]any)["partitions"].([]any)
+	if len(p) != 2 || p[0].(map[string]any)["from"] != b.From || p[1].(map[string]any)["from"] != c.From {
+		t.Errorf("the second question %v", d2["details"])
+	}
+	if got := notified(); len(got) != 1 || got[0] != contention.CoverageKey(c) {
+		t.Errorf("the second notices %v", got)
 	}
 }

@@ -65,7 +65,6 @@ type state struct {
 
 type monitor struct {
 	id string
-	nc *nats.Conn
 	js jetstream.JetStream
 	kv jetstream.KeyValue
 	// contention is the Contention Registry's bucket of the coverage leases and
@@ -127,7 +126,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	}
 	defer conn.Close()
 	m := &monitor{
-		id: rt.ID, nc: nc, js: js, o: o, head: head,
+		id: rt.ID, js: js, o: o, head: head,
 		claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic),
 		context:  contextv1.NewContextStoreClient(conn),
 		params:   ReadParams(head),
@@ -362,6 +361,9 @@ func (m *monitor) apply(ctx context.Context, family string, seq uint64, stored t
 		m.st.reviews[id] = r
 	}
 	m.st.marks[family] = mk
+	if family == "task" {
+		m.cov.observe(seq, stored, e)
+	}
 	return nil
 }
 

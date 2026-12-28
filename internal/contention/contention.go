@@ -97,62 +97,97 @@ func (r Range) Contains(p uint64) bool {
 	return p >= from || p <= to
 }
 
-// Start is the position the range starts at, and whether the range is well formed.
-func (r Range) Start() (uint64, bool) {
-	from, err1 := parse(r.From)
-	_, err2 := parse(r.To)
-	return from, err1 == nil && err2 == nil
-}
+// span is a stretch of the ring that does not wrap, both ends included.
+type span struct{ from, to uint64 }
 
-// Uncovered are the stretches of the ring outside every range, each from where
-// it starts, and one that crosses the end of the ring wrapped around it
-// (implementation §1.2.8). A malformed range covers nothing.
-func Uncovered(ranges []Range) []Range {
-	type span struct{ from, to uint64 }
-	var spans []span
+// spansOf are the stretches the ranges hold, sorted by where they start; a
+// range that wraps holds two, and a malformed one none.
+func spansOf(ranges []Range) []span {
+	var out []span
 	for _, r := range ranges {
 		from, err1 := parse(r.From)
 		to, err2 := parse(r.To)
 		switch {
 		case err1 != nil || err2 != nil:
 		case from <= to:
-			spans = append(spans, span{from, to})
+			out = append(out, span{from, to})
 		default:
-			spans = append(spans, span{from, math.MaxUint64}, span{0, to})
+			out = append(out, span{from, math.MaxUint64}, span{0, to})
 		}
 	}
-	sort.Slice(spans, func(i, j int) bool { return spans[i].from < spans[j].from })
+	sort.Slice(out, func(i, j int) bool { return out[i].from < out[j].from })
+	return out
+}
+
+// complement are the stretches of the ring outside the sorted spans, sorted.
+func complement(spans []span) []span {
 	var gaps []span
-	next, done := uint64(0), false
+	next := uint64(0)
 	for _, s := range spans {
-		if done {
-			break
-		}
 		if s.from > next {
 			gaps = append(gaps, span{next, s.from - 1})
 		}
 		if s.to == math.MaxUint64 {
-			done = true
-		} else if s.to+1 > next {
+			return gaps
+		}
+		if s.to+1 > next {
 			next = s.to + 1
 		}
 	}
-	if !done {
-		gaps = append(gaps, span{next, math.MaxUint64})
-	}
-	// A stretch that ends at the end of the ring and one that starts at its
-	// beginning are the same stretch.
-	if n := len(gaps); n > 1 && gaps[0].from == 0 && gaps[n-1].to == math.MaxUint64 {
-		gaps[0].from = gaps[n-1].from
-		gaps = gaps[:n-1]
-		sort.Slice(gaps, func(i, j int) bool { return gaps[i].from < gaps[j].from })
-	}
-	out := make([]Range, 0, len(gaps))
-	for _, g := range gaps {
-		out = append(out, Range{From: hex16(g.from), To: hex16(g.to)})
+	return append(gaps, span{next, math.MaxUint64})
+}
+
+// intersect is what two sorted lists of disjoint spans share, sorted.
+func intersect(a, b []span) []span {
+	var out []span
+	for i, j := 0, 0; i < len(a) && j < len(b); {
+		from, to := max(a[i].from, b[j].from), min(a[i].to, b[j].to)
+		if from <= to {
+			out = append(out, span{from, to})
+		}
+		if a[i].to < b[j].to {
+			i++
+		} else {
+			j++
+		}
 	}
 	return out
 }
+
+// merged are the spans as ranges, sorted by where they start: a span that ends
+// at the end of the ring and one that starts at its beginning are one range
+// that wraps.
+func merged(spans []span) []Range {
+	if n := len(spans); n > 1 && spans[0].from == 0 && spans[n-1].to == math.MaxUint64 {
+		spans = append([]span{}, spans...)
+		spans[0].from = spans[n-1].from
+		spans = spans[:n-1]
+		sort.Slice(spans, func(i, j int) bool { return spans[i].from < spans[j].from })
+	}
+	out := make([]Range, 0, len(spans))
+	for _, s := range spans {
+		out = append(out, Range{From: hex16(s.from), To: hex16(s.to)})
+	}
+	return out
+}
+
+// Uncovered are the stretches of the ring outside every range, each from where
+// it starts, and one that crosses the end of the ring wrapped around it
+// (implementation §1.2.8). A malformed range covers nothing.
+func Uncovered(ranges []Range) []Range { return merged(complement(spansOf(ranges))) }
+
+// Minus are the stretches of r outside every range of by.
+func (r Range) Minus(by []Range) []Range {
+	return merged(intersect(normalized(spansOf([]Range{r})), complement(spansOf(by))))
+}
+
+// Overlaps says whether the two ranges share a position.
+func (r Range) Overlaps(o Range) bool {
+	return len(intersect(normalized(spansOf([]Range{r})), normalized(spansOf([]Range{o})))) > 0
+}
+
+// normalized merges overlapping sorted spans into disjoint ones.
+func normalized(spans []span) []span { return complement(complement(spans)) }
 
 func hex16(p uint64) string { return fmt.Sprintf("%016x", p) }
 
@@ -305,16 +340,6 @@ type Risk struct {
 	Partitions      []Range   `json:"partitions"`
 	Added           []Range   `json:"added,omitempty"`
 	Decision        string    `json:"decision,omitempty"`
-}
-
-// Names says whether a partition of the question holds the position.
-func (r *Risk) Names(p uint64) bool {
-	for _, x := range r.Partitions {
-		if x.Contains(p) {
-			return true
-		}
-	}
-	return false
 }
 
 // ReadRisk reads risk:coverage and the revision it was read at; without one it
