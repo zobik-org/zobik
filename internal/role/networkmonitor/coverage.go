@@ -230,7 +230,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 		return nil
 	case r == nil && len(lost) > 0:
-		return m.openQuestion(ctx, head, nil, nil, lost, time.Time{}, 0)
+		return m.openQuestion(ctx, head, nil, nil, lost, 0)
 	case r == nil:
 		return nil
 	}
@@ -247,11 +247,11 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		// With run_uncontained the operator is not interrupted again about
 		// the partitions it settled (architecture §3.15.7): the new question
 		// carries them apart.
-		previous, uncontained, since := r.Partitions, r.Uncontained, r.Since
+		previous, uncontained := still(r, gaps, lost), r.Uncontained
 		if r.Decision == decisionUncontained {
-			previous, uncontained, since = nil, named, time.Time{}
+			previous, uncontained = nil, named
 		}
-		return m.openQuestion(ctx, head, previous, uncontained, added, since, rev)
+		return m.openQuestion(ctx, head, previous, uncontained, added, rev)
 	}
 	// The write is the election: only the instance that opened the question
 	// asks it (architecture §3.15.7).
@@ -318,21 +318,8 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 			return err
 		}
 	}
-	// What the partitions asked about still hold without coverage stays
-	// lost, from the question's since, even to a memory of the leases that
-	// has just started; their notices already went out.
-	var previous []contention.Range
-	since := time.Time{}
-	for _, p := range r.Partitions {
-		for _, g := range gaps {
-			for _, part := range p.Within(g) {
-				previous = append(previous, part.Minus(r.Uncontained)...)
-			}
-		}
-	}
-	if len(previous) > 0 {
-		since = r.Since
-	}
+	// Their notices already went out.
+	previous := still(r, gaps, lost)
 	held := slices.Concat(r.Uncontained, r.Partitions)
 	var added []stretch
 	for _, p := range lost {
@@ -341,7 +328,7 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 		}
 	}
 	if len(previous) > 0 || len(added) > 0 {
-		return m.openQuestion(ctx, head, previous, r.Uncontained, added, since, rev)
+		return m.openQuestion(ctx, head, previous, r.Uncontained, added, rev)
 	}
 	if len(r.Uncontained) == 0 {
 		if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
@@ -355,6 +342,37 @@ func (m *monitor) reaskQuestion(ctx context.Context, head *globalconfig.Record, 
 		return err
 	}
 	return nil
+}
+
+// still is what the partitions of the key still hold without coverage, outside
+// those settled with run_uncontained: a part keeps the expiry of the lost part
+// it falls in, or the question's since for a memory of the leases that has
+// just started (implementation §1.2.8).
+func still(r *contention.Risk, gaps []contention.Range, lost []stretch) []stretch {
+	var out []stretch
+	for _, p := range r.Partitions {
+		for _, g := range gaps {
+			for _, w := range p.Within(g) {
+				for _, part := range w.Minus(r.Uncontained) {
+					rest := []contention.Range{part}
+					for _, l := range lost {
+						var next []contention.Range
+						for _, x := range rest {
+							for _, in := range x.Within(l.Range) {
+								out = append(out, stretch{Range: in, expiry: l.expiry})
+							}
+							next = append(next, x.Minus([]contention.Range{l.Range})...)
+						}
+						rest = next
+					}
+					for _, x := range rest {
+						out = append(out, stretch{Range: x, expiry: r.Since})
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // sweep ends the roots whose last attempt did not go out and that the key no
@@ -509,14 +527,20 @@ func (c *reannounced) count(since time.Time, partitions []contention.Range) int 
 	return n
 }
 
-// openQuestion opens a question over the partitions of the previous one and
-// added, whose first attempt broadcasts the notices of added: the root's key
-// first, then risk:coverage, write-if-absent or over the revision read, and
-// then the announcement (architecture §3.15.2, implementation §1.2.8). since is
-// the previous question's, which an older expiry lowers; uncontained, the
-// partitions settled with run_uncontained, which it does not ask about.
-func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, previous, uncontained []contention.Range, added []stretch, since time.Time, rev uint64) error {
-	for _, p := range added {
+// openQuestion opens a question over previous, parts a question already named,
+// and added, whose first attempt broadcasts the notices of added: the root's
+// key first, then risk:coverage, write-if-absent with rev 0 or over the
+// revision read, and then the announcement (architecture §3.15.2,
+// implementation §1.2.8). Its since is the oldest expiry of its parts;
+// uncontained are the partitions settled with run_uncontained, which it does
+// not ask about.
+func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, previous []stretch, uncontained []contention.Range, added []stretch, rev uint64) error {
+	var since time.Time
+	var kept []contention.Range
+	for _, p := range previous {
+		kept = append(kept, p.Range)
+	}
+	for _, p := range slices.Concat(previous, added) {
 		if since.IsZero() || p.expiry.Before(since) {
 			since = p.expiry
 		}
@@ -532,7 +556,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 	}
 	r := contention.Risk{
 		TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since,
-		Partitions: contention.Merge(slices.Concat(previous, news)), Added: contention.Merge(news), Uncontained: slices.Clone(uncontained),
+		Partitions: contention.Merge(slices.Concat(kept, news)), Added: contention.Merge(news), Uncontained: slices.Clone(uncontained),
 	}
 	value, _ := json.Marshal(r)
 	var err error
