@@ -176,7 +176,9 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if err != nil {
 		return err
 	}
-	now := time.Now().UTC()
+	// With its monotonic reading: the cycle's durations are measured by this
+	// instance's clock, which a step of the wall clock does not move.
+	now := time.Now()
 	lost, gaps := m.cov.read(leases, now, ttl)
 	r, rev, err := contention.ReadRisk(ctx, m.contention)
 	if err != nil && rev != 0 {
