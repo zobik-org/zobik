@@ -170,20 +170,28 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		}
 		return nil
 	case r == nil && len(lost) > 0:
-		return m.openQuestion(ctx, head, nil, lost, time.Time{}, 0)
+		return m.openQuestion(ctx, head, nil, nil, lost, time.Time{}, 0)
 	case r == nil:
 		return nil
 	}
 	// What a lost stretch holds outside the key's partitions is a partition the
 	// key does not name.
+	named := slices.Concat(r.Partitions, r.Uncontained)
 	var added []stretch
 	for _, g := range lost {
-		for _, part := range g.Minus(r.Partitions) {
+		for _, part := range g.Minus(named) {
 			added = append(added, stretch{Range: part, expiry: g.expiry})
 		}
 	}
 	if len(added) > 0 {
-		return m.openQuestion(ctx, head, r.Partitions, added, r.Since, rev)
+		// With run_uncontained the operator is not interrupted again about
+		// the partitions it settled (architecture §3.15.7): the new question
+		// carries them apart.
+		previous, uncontained := r.Partitions, r.Uncontained
+		if r.Decision == decisionUncontained {
+			previous, uncontained = nil, named
+		}
+		return m.openQuestion(ctx, head, previous, uncontained, added, r.Since, rev)
 	}
 	// The write is the election: only the instance that opened the question
 	// asks it (architecture §3.15.7).
@@ -357,8 +365,9 @@ func (c *reannounced) count(since time.Time, partitions []contention.Range) int 
 // added, whose first attempt broadcasts the notices of added: the root's key
 // first, then risk:coverage, write-if-absent or over the revision read, and
 // then the announcement (architecture §3.15.2, implementation §1.2.8). since is
-// the previous question's, which an older expiry lowers.
-func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, previous []contention.Range, added []stretch, since time.Time, rev uint64) error {
+// the previous question's, which an older expiry lowers; uncontained, the
+// partitions settled with run_uncontained, which it does not ask about.
+func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, previous, uncontained []contention.Range, added []stretch, since time.Time, rev uint64) error {
 	for _, p := range added {
 		if since.IsZero() || p.expiry.Before(since) {
 			since = p.expiry
@@ -368,7 +377,7 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 	if err := m.putQuery(ctx, q); err != nil {
 		return err
 	}
-	r := contention.Risk{TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since, Partitions: slices.Clone(previous)}
+	r := contention.Risk{TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since, Partitions: slices.Clone(previous), Uncontained: slices.Clone(uncontained)}
 	for _, p := range added {
 		r.Partitions = append(r.Partitions, p.Range)
 		r.Added = append(r.Added, p.Range)
@@ -403,7 +412,17 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 // its own.
 func (m *monitor) ask(ctx context.Context, head *globalconfig.Record, r contention.Risk, rev uint64) error {
 	q := m.queryOf(r.TaskID)
-	if q == nil {
+	switch {
+	case q != nil:
+	case r.PreviousAttempt != "" && m.queryOf(r.PreviousAttempt) != nil:
+		// A next attempt written before its root learned of it hangs from the
+		// root of the attempt it reopens.
+		q = m.queryOf(r.PreviousAttempt).clone()
+		q.Attempts, q.LastOut = append(q.Attempts, r.TaskID), false
+		if err := m.putQuery(ctx, q); err != nil {
+			return err
+		}
+	default:
 		q = &coverageQuery{Root: claim.OpenRoot(head.ConfigVersion, topicOperator), Attempts: []string{r.TaskID}}
 		if err := m.putQuery(ctx, q); err != nil {
 			return err
@@ -588,7 +607,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				// The Spawner's close of a vacant round after round 1 ends the
 				// ordinary rounds (architecture §3.5.2, §3.13.2).
 				FinalRound: d.Vacant && r.Attempts > 1,
-				Since:      r.Since, Partitions: r.Partitions, Added: r.Added,
+				Since:      r.Since, Partitions: r.Partitions, Added: r.Added, Uncontained: r.Uncontained,
 			}
 			// The key first: the root learns of the attempt from it if the
 			// event comes again (above).

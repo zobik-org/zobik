@@ -332,6 +332,96 @@ func TestCoverageGrows(t *testing.T) {
 	}
 }
 
+// With run_uncontained the operator is not interrupted again about the
+// partitions it settled: a partition lost later is asked about alone
+// (architecture §3.15.7).
+func TestCoverageGrowsSettled(t *testing.T) {
+	o := newObserverWith(t, map[string]any{"coverage_lease_ttl": 1500})
+	kv := o.leases()
+	a := contention.Range{From: "0000000000000000", To: "3fffffffffffffff"}
+	b := contention.Range{From: "4000000000000000", To: "7fffffffffffffff"}
+	c := contention.Range{From: "8000000000000000", To: "ffffffffffffffff"}
+	for _, r := range []contention.Range{a, b, c} {
+		value, _ := json.Marshal(r)
+		if _, err := kv.Put(o.Ctx, contention.CoverageKey(r), value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked := o.Tap(bus.SubjectAnnounced(topicOperator))
+	notices := o.Tap(bus.SubjectNotice("network_risk"))
+	time.Sleep(1500 * time.Millisecond)
+	renew := func(stop chan struct{}, rs ...contention.Range) {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(300 * time.Millisecond):
+				for _, r := range rs {
+					value, _ := json.Marshal(r)
+					kv.Put(o.Ctx, contention.CoverageKey(r), value)
+				}
+			}
+		}
+	}
+	notified := func() []string {
+		var out []string
+		for deadline := time.After(2 * time.Second); ; {
+			select {
+			case m := <-notices:
+				var n bus.Event
+				json.Unmarshal(m.Data, &n)
+				out = append(out, n.Subject)
+			case <-deadline:
+				return out
+			}
+		}
+	}
+
+	stopA := make(chan struct{})
+	defer close(stopA)
+	go renew(stopA, a)
+	kv.Delete(o.Ctx, contention.CoverageKey(b))
+	kv.Delete(o.Ctx, contention.CoverageKey(c))
+	value, _ := json.Marshal(c)
+	kv.Put(o.Ctx, contention.CoverageKey(c), value)
+	stopC := make(chan struct{})
+	go renew(stopC, c)
+	e, d := question(t, asked, 5*time.Second)
+	if e == nil {
+		t.Fatal("no question")
+	}
+	if p := d["details"].(map[string]any)["partitions"].([]any); len(p) != 1 || p[0].(map[string]any)["from"] != b.From ||
+		d["details"].(map[string]any)["partitions_total"] != 3.0 {
+		t.Fatalf("the first question %v", d["details"])
+	}
+	if got := notified(); len(got) != 1 || got[0] != contention.CoverageKey(b) {
+		t.Fatalf("the first notices %v", got)
+	}
+
+	nm := o.ID("network_monitor")
+	trace := bus.TraceID(e.TraceParent)
+	o.assign(channel, topicOperator, e.Subject, trace, nm, 0)
+	o.publish(bus.SubjectTerminal(bus.TypeCompleted, nm, topicOperator), bus.TypeCompleted, channel, e.Subject, trace,
+		map[string]any{"topic": topicOperator, "decision": "run_uncontained", "metrics": someMetrics(0, 10)})
+	o.eventually("the decision was not stamped", 5*time.Second, func() bool {
+		r := o.risk()
+		return r != nil && r.Decision == "run_uncontained"
+	})
+
+	close(stopC)
+	kv.Delete(o.Ctx, contention.CoverageKey(c))
+	e2, d2 := question(t, asked, 5*time.Second)
+	if e2 == nil || e2.Subject == e.Subject {
+		t.Fatal("no question about the partition added")
+	}
+	if p := d2["details"].(map[string]any)["partitions"].([]any); len(p) != 1 || p[0].(map[string]any)["from"] != c.From {
+		t.Errorf("the second question %v", d2["details"])
+	}
+	if r := o.risk(); r == nil || len(r.Uncontained) != 1 || r.Uncontained[0] != b || r.Decision != "" {
+		t.Errorf("the key %+v", r)
+	}
+}
+
 // An attempt aborted is no answer: like the silence, it is wait, and the root
 // closes (implementation §1.2.8).
 func TestCoverageAborted(t *testing.T) {
