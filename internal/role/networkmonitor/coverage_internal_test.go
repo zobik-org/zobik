@@ -7,10 +7,11 @@ import (
 	"zobik.org/zobik/internal/contention"
 )
 
-// A stretch never covered that grows over a lease that disappears counts at
-// once, from that lease's expiry, which is never later than the read that saw
-// it gone (implementation §1.2.8).
-func TestCoverageReadMerges(t *testing.T) {
+// What a lease that disappears held counts at once, from that lease's expiry,
+// which is never later than the read that saw it gone; the part of the same
+// stretch never covered counts after the lifetime, from its first sighting
+// (implementation §1.2.8).
+func TestCoverageReadParts(t *testing.T) {
 	ttl := 30 * time.Second
 	t0 := time.Now()
 	for _, c := range []struct {
@@ -27,8 +28,12 @@ func TestCoverageReadMerges(t *testing.T) {
 			t.Fatalf("%s: a stretch never covered counted at once: %v %v", c.name, lost, gaps)
 		}
 		lost, _ := cov.read(nil, t0.Add(ttl/2), ttl)
-		if len(lost) != 1 || lost[0].From != "0000000000000000" || !lost[0].expiry.Equal(c.want) {
-			t.Errorf("%s: the merged stretch %+v", c.name, lost)
+		if len(lost) != 1 || lost[0].Range != lease.Range || !lost[0].expiry.Equal(c.want) {
+			t.Errorf("%s: what the lease held %+v", c.name, lost)
+		}
+		lost, _ = cov.read(nil, t0.Add(ttl), ttl)
+		if len(lost) != 2 || lost[0].From != "0000000000000000" || !lost[0].expiry.Equal(t0) || !lost[1].expiry.Equal(c.want) {
+			t.Errorf("%s: the part never covered %+v", c.name, lost)
 		}
 	}
 }

@@ -181,6 +181,14 @@ func (r Range) Minus(by []Range) []Range {
 	return merged(intersect(normalized(spansOf([]Range{r})), complement(spansOf(by))))
 }
 
+// Within are the stretches of r inside o.
+func (r Range) Within(o Range) []Range {
+	return merged(intersect(normalized(spansOf([]Range{r})), normalized(spansOf([]Range{o}))))
+}
+
+// Merge joins the ranges into the stretches they cover together.
+func Merge(ranges []Range) []Range { return merged(normalized(spansOf(ranges))) }
+
 // Overlaps says whether the two ranges share a position.
 func (r Range) Overlaps(o Range) bool {
 	return len(intersect(normalized(spansOf([]Range{r})), normalized(spansOf([]Range{o})))) > 0

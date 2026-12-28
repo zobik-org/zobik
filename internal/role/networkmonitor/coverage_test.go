@@ -417,6 +417,12 @@ func TestCoverageGrowsSettled(t *testing.T) {
 	if p := d2["details"].(map[string]any)["partitions"].([]any); len(p) != 1 || p[0].(map[string]any)["from"] != c.From {
 		t.Errorf("the second question %v", d2["details"])
 	}
+	// Its since is that of the partition it asks about.
+	first, _ := time.Parse(time.RFC3339Nano, d["details"].(map[string]any)["oldest_lease_expiry"].(string))
+	second, _ := time.Parse(time.RFC3339Nano, d2["details"].(map[string]any)["oldest_lease_expiry"].(string))
+	if !second.After(first) {
+		t.Errorf("the second question's since %s is not after the first's %s", second, first)
+	}
 	if r := o.risk(); r == nil || len(r.Uncontained) != 1 || r.Uncontained[0] != b || r.Decision != "" {
 		t.Errorf("the key %+v", r)
 	}

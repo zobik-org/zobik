@@ -68,7 +68,7 @@ func (q *coverageQuery) last() string { return q.Attempts[len(q.Attempts)-1] }
 type coverage struct {
 	// seen is the last value read of each live lease, by its key.
 	seen map[string]contention.Lease
-	// stretches are the stretches without coverage of the last read.
+	// stretches are the parts without coverage of the last read.
 	stretches []stretch
 	// total is partitions_total as of the last read.
 	total int
@@ -84,8 +84,8 @@ type reannounced struct {
 	seq  uint64
 }
 
-// stretch is a stretch of the ring without coverage: when it was first seen
-// so, and its expiry once it counts as without coverage.
+// stretch is a part of the ring without coverage: when it was first seen so,
+// and its expiry once it counts as without coverage.
 type stretch struct {
 	contention.Range
 	first, expiry time.Time
@@ -174,7 +174,7 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	case r == nil:
 		return nil
 	}
-	// What a lost stretch holds outside the key's partitions is a partition the
+	// What a lost part holds outside the key's partitions is a partition the
 	// key does not name.
 	named := slices.Concat(r.Partitions, r.Uncontained)
 	var added []stretch
@@ -187,16 +187,21 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 		// With run_uncontained the operator is not interrupted again about
 		// the partitions it settled (architecture §3.15.7): the new question
 		// carries them apart.
-		previous, uncontained := r.Partitions, r.Uncontained
+		previous, uncontained, since := r.Partitions, r.Uncontained, r.Since
 		if r.Decision == decisionUncontained {
-			previous, uncontained = nil, named
+			previous, uncontained, since = nil, named, time.Time{}
 		}
-		return m.openQuestion(ctx, head, previous, uncontained, added, r.Since, rev)
+		return m.openQuestion(ctx, head, previous, uncontained, added, since, rev)
 	}
 	// The write is the election: only the instance that opened the question
 	// asks it (architecture §3.15.7).
 	if !r.Announced && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
+	}
+	// A question no instance asked is left to expire: the instance that
+	// opened it is gone, and the next read opens it again.
+	if !r.Announced {
+		return nil
 	}
 	// The key lives the bucket's lifetime, which the Tracing Collector sets
 	// (implementation §1.2.10): the renewal follows the shorter of the two.
@@ -240,13 +245,13 @@ func (m *monitor) sweep(ctx context.Context, r *contention.Risk) error {
 	return nil
 }
 
-// read brings the memory of the leases up to date and returns the stretches
-// that count as without coverage, with their expiry, and every stretch outside
-// a live range. A stretch counts at once if a lease that held part of it
-// disappeared, with that lease's last write plus ttl as its expiry; otherwise
-// once it stays uncovered for ttl from when it was first seen so, which is its
-// expiry (implementation §1.2.8). A stretch keeps the oldest first sighting
-// and expiry of the stretches of the previous read it overlaps.
+// read brings the memory of the leases up to date and returns the parts of
+// the ring that count as without coverage, each with its expiry, and every
+// stretch outside a live range. What a lease the role saw disappear held
+// counts at once, with that lease's last write plus ttl as its expiry; a part
+// the role did not see covered counts once it stays uncovered for ttl from when
+// it was first seen so, which is its expiry; and a part keeps its sighting and
+// expiry while it stays uncovered (implementation §1.2.8).
 func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Duration) (lost []stretch, gaps []contention.Range) {
 	live := map[string]contention.Lease{}
 	ranges := make([]contention.Range, 0, len(leases))
@@ -254,49 +259,49 @@ func (c *coverage) read(leases []contention.Lease, now time.Time, ttl time.Durat
 		live[l.Key] = l
 		ranges = append(ranges, l.Range)
 	}
-	var vanished []contention.Lease
+	var vanished []stretch
 	for k, l := range c.seen {
 		if _, ok := live[k]; !ok {
-			vanished = append(vanished, l)
-		}
-	}
-	c.seen = live
-	gaps = contention.Uncovered(ranges)
-	c.total = len(leases) + len(gaps)
-	stretches := make([]stretch, 0, len(gaps))
-	for _, g := range gaps {
-		s := stretch{Range: g, first: now}
-		for _, p := range c.stretches {
-			if !g.Overlaps(p.Range) {
-				continue
-			}
-			if p.first.Before(s.first) {
-				s.first = p.first
-			}
-			if !p.expiry.IsZero() && (s.expiry.IsZero() || p.expiry.Before(s.expiry)) {
-				s.expiry = p.expiry
-			}
-		}
-		for _, l := range vanished {
 			// The lifetime the lease had may be shorter than the current one:
 			// an expiry is never later than the read that saw it gone.
 			x := l.Written.Add(ttl)
 			if x.After(now) {
 				x = now
 			}
-			if g.Overlaps(l.Range) && (s.expiry.IsZero() || x.Before(s.expiry)) {
-				s.expiry = x
-			}
-		}
-		if s.expiry.IsZero() && now.Sub(s.first) >= ttl {
-			s.expiry = s.first
-		}
-		stretches = append(stretches, s)
-		if !s.expiry.IsZero() {
-			lost = append(lost, s)
+			vanished = append(vanished, stretch{Range: l.Range, first: now, expiry: x})
 		}
 	}
-	c.stretches = stretches
+	// Where vanished leases overlap, the older expiry holds.
+	slices.SortFunc(vanished, func(a, b stretch) int { return a.expiry.Compare(b.expiry) })
+	c.seen = live
+	gaps = contention.Uncovered(ranges)
+	c.total = len(leases) + len(gaps)
+	var parts []stretch
+	for _, g := range gaps {
+		var held []contention.Range
+		for _, sources := range [][]stretch{c.stretches, vanished} {
+			for _, p := range sources {
+				for _, r := range g.Within(p.Range) {
+					for _, part := range r.Minus(held) {
+						parts = append(parts, stretch{Range: part, first: p.first, expiry: p.expiry})
+					}
+				}
+				held = append(held, p.Range)
+			}
+		}
+		for _, part := range g.Minus(held) {
+			parts = append(parts, stretch{Range: part, first: now})
+		}
+	}
+	for i := range parts {
+		if parts[i].expiry.IsZero() && now.Sub(parts[i].first) >= ttl {
+			parts[i].expiry = parts[i].first
+		}
+		if !parts[i].expiry.IsZero() {
+			lost = append(lost, parts[i])
+		}
+	}
+	c.stretches = parts
 	return lost, gaps
 }
 
@@ -377,10 +382,14 @@ func (m *monitor) openQuestion(ctx context.Context, head *globalconfig.Record, p
 	if err := m.putQuery(ctx, q); err != nil {
 		return err
 	}
-	r := contention.Risk{TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since, Partitions: slices.Clone(previous), Uncontained: slices.Clone(uncontained)}
+	// Neighboring parts read as a single partition (implementation §1.2.8).
+	var news []contention.Range
 	for _, p := range added {
-		r.Partitions = append(r.Partitions, p.Range)
-		r.Added = append(r.Added, p.Range)
+		news = append(news, p.Range)
+	}
+	r := contention.Risk{
+		TaskID: q.last(), Requester: m.id, Attempts: 1, Since: since,
+		Partitions: slices.Concat(previous, contention.Merge(news)), Added: contention.Merge(news), Uncontained: slices.Clone(uncontained),
 	}
 	value, _ := json.Marshal(r)
 	var err error
