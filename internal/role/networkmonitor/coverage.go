@@ -165,7 +165,8 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 			return nil
 		}
 		log.Printf("network_monitor: the ring is covered again")
-		if err := m.contention.Delete(ctx, contention.RiskCoverageKey); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
+		// Over the revision read: a question written since is read next cycle.
+		if err := m.contention.Delete(ctx, contention.RiskCoverageKey, jetstream.LastRevision(rev)); err != nil && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			return err
 		}
 		return nil
@@ -198,9 +199,9 @@ func (m *monitor) watchCoverage(ctx context.Context, head *globalconfig.Record) 
 	if !r.Announced && r.Requester == m.id {
 		return m.ask(ctx, head, *r, rev)
 	}
-	// A question no instance asked is left to expire: the instance that
-	// opened it is gone, and the next read opens it again.
-	if !r.Announced {
+	// Only the instance that opened an open question can carry it on: another
+	// leaves its key to expire, and the next read after that opens it again.
+	if r.Requester != m.id && r.Decision == "" {
 		return nil
 	}
 	// The key lives the bucket's lifetime, which the Tracing Collector sets
