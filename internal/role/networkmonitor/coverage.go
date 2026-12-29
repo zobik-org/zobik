@@ -525,6 +525,16 @@ func (m *monitor) notify(ctx context.Context, taskID string, p contention.Range,
 	return bus.Publish(ctx, m.js, bus.SubjectNotice(topicNetworkRisk), ne)
 }
 
+// reaskUnawarded asks the question again when a close is discarded for an
+// attempt whose award the role never recorded: that award may be one it has
+// not applied yet, and the close the real one (implementation §6, The root and
+// the split Operator Channel).
+func (m *monitor) reaskUnawarded(q *coverageQuery, taskID string) {
+	if q.Assignees[taskID] == "" {
+		m.reask.Store(true)
+	}
+}
+
 // queryOf is the root whose attempts include taskID. The caller holds cmu.
 func (m *monitor) queryOf(taskID string) *coverageQuery {
 	for _, q := range m.queries {
@@ -596,11 +606,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 		case bus.TypeCompleted:
 			if q.Assignees[e.Subject] != e.Source {
 				log.Printf("network_monitor: %s on %s comes from %s, which holds no award of it: discarded", e.Type, e.Subject, e.Source)
-				// An answer to an attempt whose award the role never recorded
-				// may be the real one: the question is asked again.
-				if q.Assignees[e.Subject] == "" {
-					m.reask.Store(true)
-				}
+				m.reaskUnawarded(q, e.Subject)
 				return nil
 			}
 			var d struct {
@@ -623,6 +629,14 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				return err
 			}
 		case bus.TypeFailed:
+			// The awarded channel closes a round it did not answer, and the
+			// Spawner one with no proposal, also one whose award lapsed
+			// (implementation §6, The root and the split Operator Channel).
+			if !m.isSpawner(e.Source) && q.Assignees[e.Subject] != e.Source {
+				log.Printf("network_monitor: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
+				m.reaskUnawarded(q, e.Subject)
+				return nil
+			}
 			if r.FinalRound {
 				log.Printf("network_monitor: the coverage question %s closed its final round without an answer: wait", e.Subject)
 				if err := m.silence(ctx, *r, rev); err != nil {
@@ -638,7 +652,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				TaskID: coverageEventID(e.Subject, "reopen"), Attempts: r.Attempts + 1, PreviousAttempt: e.Subject,
 				// The Spawner's close of a vacant round after round 1 ends the
 				// ordinary rounds (architecture §3.5.2, §3.13.2).
-				FinalRound: d.Vacant && r.Attempts > 1,
+				FinalRound: d.Vacant && m.isSpawner(e.Source) && r.Attempts > 1,
 				Since:      r.Since, Partitions: r.Partitions,
 			}
 			// The key first: the root learns of the attempt from it if the

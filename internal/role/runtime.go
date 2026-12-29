@@ -50,6 +50,10 @@ const (
 	// reaches the tenant-wide pieces by their names verifies them with
 	// (implementation §6, The tenant CA, the link and the join code).
 	FileTenantCA = "tenant_ca.pem"
+	// FileSpawnerPub is the Spawner's platform identity, from which a requester
+	// of the operator's queries applies the close of a round no channel claimed
+	// (implementation §6, The root and the split Operator Channel).
+	FileSpawnerPub = "spawner.pub"
 
 	// DataDir is where a role with a data volume mounts it: the Context Store's content.
 	DataDir = "/var/lib/zobik-data"
@@ -82,6 +86,8 @@ type Runtime struct {
 
 	ready atomic.Bool
 	conn  atomic.Pointer[nats.Conn]
+	// spawner is the last valid Spawner identity read from the volume.
+	spawner atomic.Pointer[string]
 
 	mu    sync.Mutex
 	loops []*Loop
@@ -255,6 +261,32 @@ func (rt *Runtime) TenantCA() ([]byte, error) {
 		return nil, fmt.Errorf("role: the tenant CA: %w", err)
 	}
 	return b, nil
+}
+
+// SpawnerID reads the Spawner's platform identity from the volume; it is read
+// on each call, so an act of deployment that gives the Spawner another one
+// applies without restarting the role. A read that fails or finds no user
+// public key, as while the act rewrites the file, keeps the last valid one.
+func (rt *Runtime) SpawnerID() (string, error) {
+	b, err := os.ReadFile(filepath.Join(rt.dir, FileSpawnerPub))
+	if err == nil {
+		if id := strings.TrimSpace(string(b)); nkeys.IsValidPublicUserKey(id) {
+			rt.spawner.Store(&id)
+			return id, nil
+		}
+		err = errors.New("not a user public key")
+	}
+	if last := rt.spawner.Load(); last != nil {
+		return *last, nil
+	}
+	return "", fmt.Errorf("role: the Spawner's identity: %w", err)
+}
+
+// IsSpawner says whether id is the Spawner's platform identity, as the volume
+// holds it now.
+func (rt *Runtime) IsSpawner(id string) bool {
+	spawner, err := rt.SpawnerID()
+	return err == nil && id == spawner
 }
 
 // Account reads the network's account JWT from the volume and verifies it

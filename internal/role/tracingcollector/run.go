@@ -3,6 +3,7 @@ package tracingcollector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -65,7 +66,11 @@ type collector struct {
 	read map[string]time.Time
 
 	// The half that answers trace_query (architecture §3.10).
-	id        string
+	id string
+	// isSpawner says whether an identity is the Spawner's, the only one besides
+	// the award whose task.failed on the operator's query applies
+	// (implementation §6, The root and the split Operator Channel).
+	isSpawner func(string) bool
 	claimant  *claim.Claimant
 	context   contextv1.ContextStoreClient
 	answering sync.WaitGroup
@@ -134,9 +139,13 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		return err
 	}
 	defer conn.Close()
+	// The role does not start without the Spawner's identity.
+	if _, err := rt.SpawnerID(); err != nil {
+		return err
+	}
 	c := &collector{
 		store: store, backend: o.Backend, res: res, traces: loaded, read: map[string]time.Time{},
-		id: rt.ID, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
+		id: rt.ID, isSpawner: rt.IsSpawner, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
 		js: js, contention: contentionKV, budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
 		pinned: pinned{by: map[string]thresholds{}},
 	}
@@ -248,7 +257,11 @@ func (c *collector) handle(ctx context.Context, m jetstream.Msg) {
 		m.NakWithDelay(time.Second)
 		return
 	}
-	if err := c.contain(ctx, traceID, f, &e, m.Subject(), held, counted); err != nil {
+	if err := c.contain(ctx, traceID, f, &e, m.Subject(), held, counted); errors.Is(err, errAwaitAward) && meta.NumDelivered >= awardDeliveries {
+		// No award came for it: from neither the award nor the Spawner
+		// (implementation §6, The root and the split Operator Channel).
+		log.Printf("tracing_collector: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
+	} else if err != nil {
 		log.Printf("tracing_collector: containing %s on %s: %v", traceID, e.ID, err)
 		m.NakWithDelay(time.Second)
 		return
