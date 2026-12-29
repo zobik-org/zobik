@@ -457,7 +457,7 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 			Attempts: fz.Attempts + 1, PreviousAttempt: f.Task,
 			// The Spawner's close of a vacant round after round 1 ends the
 			// ordinary rounds (architecture §3.5.2, §3.13.2).
-			FinalRound: d.Vacant && fz.Attempts > 1,
+			FinalRound: d.Vacant && c.isSpawner(f.Source) && fz.Attempts > 1,
 		}
 		value, _ := json.Marshal(next)
 		rev, err = c.contention.Update(ctx, contention.FreezeKey(traceID), value, rev)

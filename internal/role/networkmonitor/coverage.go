@@ -650,7 +650,7 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				TaskID: coverageEventID(e.Subject, "reopen"), Attempts: r.Attempts + 1, PreviousAttempt: e.Subject,
 				// The Spawner's close of a vacant round after round 1 ends the
 				// ordinary rounds (architecture §3.5.2, §3.13.2).
-				FinalRound: d.Vacant && r.Attempts > 1,
+				FinalRound: d.Vacant && m.isSpawner(e.Source) && r.Attempts > 1,
 				Since:      r.Since, Partitions: r.Partitions,
 			}
 			// The key first: the root learns of the attempt from it if the
