@@ -208,35 +208,46 @@ func TestCoverageSilence(t *testing.T) {
 		t.Fatal("no question")
 	}
 	trace := bus.TraceID(e.TraceParent)
-	fail := func(task string, vacant bool) {
+	fail := func(source, task string, vacant bool) {
 		data := map[string]any{"topic": topicOperator, "failure_reason": "nobody answered", "metrics": someMetrics(0, 10)}
 		if vacant {
 			data["vacant"] = true
 		}
-		o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, o.ID("spawner"), task, trace, data)
+		o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, source, task, trace, data)
 	}
-	// A failure from neither the award nor the Spawner is discarded
-	// (implementation §6, The root and the split Operator Channel).
+	// A failure from neither the award nor the Spawner is discarded, and so
+	// is the Spawner's once a channel holds the award (implementation §6, The
+	// root and the split Operator Channel).
+	fail("UOTHER", e.Subject, true)
 	o.assign(channel, topicOperator, e.Subject, trace, nm, 0)
-	o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, "UOTHER", e.Subject, trace,
-		map[string]any{"topic": topicOperator, "failure_reason": "forged", "vacant": true, "metrics": someMetrics(0, 10)})
+	fail(o.ID("spawner"), e.Subject, true)
 	if next, _ := question(t, asked, 2*time.Second); next != nil {
 		t.Fatal("a forged failure opened the next attempt")
 	}
+	// Only the Spawner's vacant mark ends the ordinary rounds.
 	previous := e.Subject
-	for round, vacant := range []bool{false, true} {
-		fail(previous, vacant)
+	for round, step := range []struct {
+		awarded, vacant, final bool
+	}{{true, false, false}, {true, true, false}, {false, true, true}} {
+		source := o.ID("spawner")
+		if step.awarded {
+			if round > 0 {
+				o.assign(channel, topicOperator, previous, trace, nm, 0)
+			}
+			source = channel
+		}
+		fail(source, previous, step.vacant)
 		next, d := question(t, asked, 5*time.Second)
 		if next == nil {
 			t.Fatalf("no attempt after round %d", round+1)
 		}
 		if bus.TraceID(next.TraceParent) != trace || d["previous_attempt"] != previous || d["current_attempts"] != float64(round+2) ||
-			(d["final_round"] == true) != vacant {
+			(d["final_round"] == true) != step.final {
 			t.Errorf("the attempt after round %d %v", round+1, d)
 		}
 		previous = next.Subject
 	}
-	fail(previous, false)
+	fail(o.ID("spawner"), previous, false)
 	o.eventually("the silence was not stamped", 5*time.Second, func() bool {
 		r := o.risk()
 		return r != nil && r.Decision == "wait"

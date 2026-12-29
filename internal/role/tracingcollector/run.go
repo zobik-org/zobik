@@ -257,7 +257,7 @@ func (c *collector) handle(ctx context.Context, m jetstream.Msg) {
 		m.NakWithDelay(time.Second)
 		return
 	}
-	if err := c.contain(ctx, traceID, f, &e, m.Subject(), held, counted); errors.Is(err, errAwaitAward) && meta.NumDelivered >= awardDeliveries {
+	if err := c.contain(ctx, traceID, f, &e, m.Subject(), held, counted); errors.Is(err, errAwaitAward) && time.Since(meta.Timestamp) >= awardWait {
 		// No award came for it: from neither the award nor the Spawner.
 		log.Printf("tracing_collector: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
 	} else if err != nil {
