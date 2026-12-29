@@ -389,13 +389,22 @@ func (c *collector) ask(ctx context.Context, traceID string, fz contention.Freez
 	return nil
 }
 
-// errAwaitAward is a task.failed of the query from an identity that is not the
+// errAwaitAward is a close of the query from an identity that is not the
 // Spawner, for an attempt whose award the role has not kept yet: it is
-// redelivered for the award to come first, until awardWait after it was
-// stored.
+// redelivered for the award to come first, up to awardDeliveries times, about
+// a minute (implementation §6, The root and the split Operator Channel).
 var errAwaitAward = errors.New("the award of the attempt is not kept yet")
 
-const awardWait = time.Minute
+const awardDeliveries = 60
+
+// awardOf is the identity the role keeps as the award of the attempt task, or
+// empty.
+func (c *collector) awardOf(traceID, task string) string {
+	if v := c.viewOf(traceID); v != nil {
+		return v.assignees[task]
+	}
+	return ""
+}
 
 // applyAnswer applies what came back for the open question of the trace: an answer
 // to another attempt is discarded; a round without an answer opens the next
@@ -417,8 +426,12 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 	}
 	switch f.Type {
 	case bus.TypeCompleted:
-		v := c.viewOf(traceID)
-		if v == nil || v.assignees[f.Task] != f.Source {
+		// Only the awarded channel answers (implementation §6, The root and
+		// the split Operator Channel).
+		switch a := c.awardOf(traceID, f.Task); {
+		case a == "":
+			return errAwaitAward
+		case a != f.Source:
 			log.Printf("tracing_collector: %s on %s comes from %s, which holds no award of it: discarded", f.Type, f.Task, f.Source)
 			return nil
 		}
@@ -436,16 +449,13 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 		// The awarded channel closes a round it did not answer, and the
 		// Spawner one no channel claimed (implementation §6, The root and the
 		// split Operator Channel).
-		var a string
-		if v := c.viewOf(traceID); v != nil {
-			a = v.assignees[f.Task]
-		}
-		switch {
-		case a == "" && !c.isSpawner(f.Source):
-			// A close of an attempt whose award the role has not kept yet
-			// may be the real one: it waits for the award, redelivered.
+		// The Spawner's close follows a round with no proposal, also one
+		// whose award lapsed and was announced again.
+		switch a := c.awardOf(traceID, f.Task); {
+		case c.isSpawner(f.Source) || a == f.Source:
+		case a == "":
 			return errAwaitAward
-		case a != "" && a != f.Source:
+		default:
 			log.Printf("tracing_collector: %s on %s comes from %s, which holds no award of it: discarded", f.Type, f.Task, f.Source)
 			return nil
 		}

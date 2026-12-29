@@ -597,7 +597,8 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			if q.Assignees[e.Subject] != e.Source {
 				// The role records every award of its attempts before their
 				// closes, or asks again when it may have missed one: an answer
-				// from outside the award is not the real one.
+				// from outside the award is not the real one (implementation
+				// §6, The root and the split Operator Channel).
 				log.Printf("network_monitor: %s on %s comes from %s, which holds no award of it: discarded", e.Type, e.Subject, e.Source)
 				return nil
 			}
@@ -622,10 +623,10 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			}
 		case bus.TypeFailed:
 			// The awarded channel closes a round it did not answer, and the
-			// Spawner one no channel claimed (implementation §6, The root and
-			// the split Operator Channel).
-			if a := q.Assignees[e.Subject]; a != e.Source && (a != "" || !m.isSpawner(e.Source)) {
-				log.Printf("network_monitor: %s on %s comes from %s, neither its award nor the Spawner on a round no channel claimed: discarded", e.Type, e.Subject, e.Source)
+			// Spawner one with no proposal, also one whose award lapsed
+			// (implementation §6, The root and the split Operator Channel).
+			if !m.isSpawner(e.Source) && q.Assignees[e.Subject] != e.Source {
+				log.Printf("network_monitor: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
 				return nil
 			}
 			if r.FinalRound {

@@ -215,28 +215,25 @@ func TestCoverageSilence(t *testing.T) {
 		}
 		o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, source, task, trace, data)
 	}
-	// A failure from neither the award nor the Spawner is discarded, and so
-	// is the Spawner's once a channel holds the award (implementation §6, The
-	// root and the split Operator Channel).
+	// A failure from neither the award nor the Spawner is discarded
+	// (implementation §6, The root and the split Operator Channel).
 	fail("UOTHER", e.Subject, true)
 	o.assign(channel, topicOperator, e.Subject, trace, nm, 0)
-	fail(o.ID("spawner"), e.Subject, true)
+	fail("UOTHER", e.Subject, true)
 	if next, _ := question(t, asked, 2*time.Second); next != nil {
 		t.Fatal("a forged failure opened the next attempt")
 	}
-	// Only the Spawner's vacant mark ends the ordinary rounds.
+	// Only the Spawner's vacant mark ends the ordinary rounds, and the
+	// Spawner closes a round whose award lapsed too.
 	previous := e.Subject
 	for round, step := range []struct {
-		awarded, vacant, final bool
-	}{{true, false, false}, {true, true, false}, {false, true, true}} {
-		source := o.ID("spawner")
-		if step.awarded {
-			if round > 0 {
-				o.assign(channel, topicOperator, previous, trace, nm, 0)
-			}
-			source = channel
+		source        string
+		vacant, final bool
+	}{{channel, false, false}, {channel, true, false}, {o.ID("spawner"), true, true}} {
+		if round > 0 {
+			o.assign(channel, topicOperator, previous, trace, nm, 0)
 		}
-		fail(source, previous, step.vacant)
+		fail(step.source, previous, step.vacant)
 		next, d := question(t, asked, 5*time.Second)
 		if next == nil {
 			t.Fatalf("no attempt after round %d", round+1)
