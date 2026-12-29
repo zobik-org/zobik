@@ -217,6 +217,7 @@ func TestCoverageSilence(t *testing.T) {
 	}
 	// A failure from neither the award nor the Spawner is discarded
 	// (implementation §6, The root and the split Operator Channel).
+	o.assign(channel, topicOperator, e.Subject, trace, nm, 0)
 	o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, "UOTHER", e.Subject, trace,
 		map[string]any{"topic": topicOperator, "failure_reason": "forged", "vacant": true, "metrics": someMetrics(0, 10)})
 	if next, _ := question(t, asked, 2*time.Second); next != nil {

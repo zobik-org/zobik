@@ -389,6 +389,13 @@ func (c *collector) ask(ctx context.Context, traceID string, fz contention.Freez
 	return nil
 }
 
+// errAwaitAward is a task.failed of the query from an identity that is not the
+// Spawner, for an attempt whose award the role has not kept yet: it is
+// redelivered, up to awardDeliveries times, for the award to come first.
+var errAwaitAward = errors.New("the award of the attempt is not kept yet")
+
+const awardDeliveries = 5
+
 // applyAnswer applies what came back for the open question of the trace: an answer
 // to another attempt is discarded; a round without an answer opens the next
 // one, and once the final round closes, silence is abandon (architecture
@@ -429,6 +436,11 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 		// Spawner one no channel claimed (implementation §6, The root and the
 		// split Operator Channel).
 		if v := c.viewOf(traceID); !c.isSpawner(f.Source) && (v == nil || v.assignees[f.Task] != f.Source) {
+			// A close of an attempt whose award the role has not kept yet
+			// may be the real one: it waits for the award, redelivered.
+			if v == nil || v.assignees[f.Task] == "" {
+				return errAwaitAward
+			}
 			log.Printf("tracing_collector: %s on %s comes from %s, neither its award nor the Spawner: discarded", f.Type, f.Task, f.Source)
 			return nil
 		}

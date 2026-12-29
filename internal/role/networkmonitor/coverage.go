@@ -627,10 +627,12 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 			// Spawner one no channel claimed (implementation §6, The root and
 			// the split Operator Channel).
 			if !m.isSpawner(e.Source) && q.Assignees[e.Subject] != e.Source {
-				// The award comes before the close in the stream: one the role
-				// did not record was lost to a gap or let go, and either already
-				// asks the question again.
 				log.Printf("network_monitor: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
+				// A close of an attempt whose award the role never recorded
+				// may be the real one: the question is asked again.
+				if q.Assignees[e.Subject] == "" {
+					m.reask.Store(true)
+				}
 				return nil
 			}
 			if r.FinalRound {

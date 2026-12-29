@@ -86,6 +86,8 @@ type Runtime struct {
 
 	ready atomic.Bool
 	conn  atomic.Pointer[nats.Conn]
+	// spawner is the last valid Spawner identity read from the volume.
+	spawner atomic.Pointer[string]
 
 	mu    sync.Mutex
 	loops []*Loop
@@ -263,13 +265,21 @@ func (rt *Runtime) TenantCA() ([]byte, error) {
 
 // SpawnerID reads the Spawner's platform identity from the volume; it is read
 // on each call, so an act of deployment that gives the Spawner another one
-// applies without restarting the role.
+// applies without restarting the role. A read that fails or finds no user
+// public key, as while the act rewrites the file, keeps the last valid one.
 func (rt *Runtime) SpawnerID() (string, error) {
 	b, err := os.ReadFile(filepath.Join(rt.dir, FileSpawnerPub))
-	if err != nil {
-		return "", fmt.Errorf("role: the Spawner's identity: %w", err)
+	if err == nil {
+		if id := strings.TrimSpace(string(b)); nkeys.IsValidPublicUserKey(id) {
+			rt.spawner.Store(&id)
+			return id, nil
+		}
+		err = errors.New("not a user public key")
 	}
-	return string(b), nil
+	if last := rt.spawner.Load(); last != nil {
+		return *last, nil
+	}
+	return "", fmt.Errorf("role: the Spawner's identity: %w", err)
 }
 
 // IsSpawner says whether id is the Spawner's platform identity, as the volume
