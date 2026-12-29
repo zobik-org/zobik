@@ -66,10 +66,10 @@ type collector struct {
 
 	// The half that answers trace_query (architecture §3.10).
 	id string
-	// spawner is the Spawner's identity, the only one besides the award whose
-	// task.failed on the operator's query applies (implementation §6, The root
-	// and the split Operator Channel).
-	spawner   string
+	// isSpawner says whether an identity is the Spawner's, the only one besides
+	// the award whose task.failed on the operator's query applies
+	// (implementation §6, The root and the split Operator Channel).
+	isSpawner func(string) bool
 	claimant  *claim.Claimant
 	context   contextv1.ContextStoreClient
 	answering sync.WaitGroup
@@ -138,13 +138,13 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		return err
 	}
 	defer conn.Close()
-	spawner, err := rt.SpawnerID()
-	if err != nil {
+	// The role does not start without the Spawner's identity.
+	if _, err := rt.SpawnerID(); err != nil {
 		return err
 	}
 	c := &collector{
 		store: store, backend: o.Backend, res: res, traces: loaded, read: map[string]time.Time{},
-		id: rt.ID, spawner: spawner, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
+		id: rt.ID, isSpawner: rt.IsSpawner, claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic), context: contextv1.NewContextStoreClient(conn),
 		js: js, contention: contentionKV, budgets: &budgets{kv: budgetKV}, renewed: map[string]time.Time{},
 		pinned: pinned{by: map[string]thresholds{}},
 	}

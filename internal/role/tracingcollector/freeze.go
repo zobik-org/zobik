@@ -428,7 +428,7 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 		// The awarded channel closes a round it did not answer, and the
 		// Spawner one no channel claimed (implementation §6, The root and the
 		// split Operator Channel).
-		if v := c.viewOf(traceID); f.Source != c.spawner && (v == nil || v.assignees[f.Task] != f.Source) {
+		if v := c.viewOf(traceID); !c.isSpawner(f.Source) && (v == nil || v.assignees[f.Task] != f.Source) {
 			log.Printf("tracing_collector: %s on %s comes from %s, neither its award nor the Spawner: discarded", f.Type, f.Task, f.Source)
 			return nil
 		}

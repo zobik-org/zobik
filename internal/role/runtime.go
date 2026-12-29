@@ -261,13 +261,22 @@ func (rt *Runtime) TenantCA() ([]byte, error) {
 	return b, nil
 }
 
-// SpawnerID reads the Spawner's platform identity from the volume.
+// SpawnerID reads the Spawner's platform identity from the volume; it is read
+// on each call, so an act of deployment that gives the Spawner another one
+// applies without restarting the role.
 func (rt *Runtime) SpawnerID() (string, error) {
 	b, err := os.ReadFile(filepath.Join(rt.dir, FileSpawnerPub))
 	if err != nil {
 		return "", fmt.Errorf("role: the Spawner's identity: %w", err)
 	}
 	return string(b), nil
+}
+
+// IsSpawner says whether id is the Spawner's platform identity, as the volume
+// holds it now.
+func (rt *Runtime) IsSpawner(id string) bool {
+	spawner, err := rt.SpawnerID()
+	return err == nil && id == spawner
 }
 
 // Account reads the network's account JWT from the volume and verifies it

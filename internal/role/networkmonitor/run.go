@@ -62,12 +62,12 @@ type state struct {
 
 type monitor struct {
 	id string
-	// spawner is the Spawner's identity, the only one besides the award whose
-	// task.failed on the operator's query applies (implementation §6, The root
-	// and the split Operator Channel).
-	spawner string
-	js      jetstream.JetStream
-	kv      jetstream.KeyValue
+	// isSpawner says whether an identity is the Spawner's, the only one besides
+	// the award whose task.failed on the operator's query applies
+	// (implementation §6, The root and the split Operator Channel).
+	isSpawner func(string) bool
+	js        jetstream.JetStream
+	kv        jetstream.KeyValue
 	// contention is the Contention Registry's bucket of the coverage leases and
 	// risk:coverage (implementation §1.2.10).
 	contention jetstream.KeyValue
@@ -137,12 +137,12 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		return err
 	}
 	defer conn.Close()
-	spawner, err := rt.SpawnerID()
-	if err != nil {
+	// The role does not start without the Spawner's identity.
+	if _, err := rt.SpawnerID(); err != nil {
 		return err
 	}
 	m := &monitor{
-		id: rt.ID, spawner: spawner, js: js, o: o, head: head,
+		id: rt.ID, isSpawner: rt.IsSpawner, js: js, o: o, head: head,
 		claimant: claim.New(rt.ID, rt.Credential, js, nc, Topic),
 		context:  contextv1.NewContextStoreClient(conn),
 		params:   ReadParams(head),
