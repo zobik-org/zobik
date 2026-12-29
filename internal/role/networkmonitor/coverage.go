@@ -623,6 +623,13 @@ func (m *monitor) coverageEvent(ctx context.Context, e *bus.Event, subject strin
 				return err
 			}
 		case bus.TypeFailed:
+			// The awarded channel closes a round it did not answer, and the
+			// Spawner one no channel claimed (implementation §6, The root and
+			// the split Operator Channel).
+			if e.Source != m.spawner && q.Assignees[e.Subject] != e.Source {
+				log.Printf("network_monitor: %s on %s comes from %s, neither its award nor the Spawner: discarded", e.Type, e.Subject, e.Source)
+				return nil
+			}
 			if r.FinalRound {
 				log.Printf("network_monitor: the coverage question %s closed its final round without an answer: wait", e.Subject)
 				if err := m.silence(ctx, *r, rev); err != nil {

@@ -213,7 +213,14 @@ func TestCoverageSilence(t *testing.T) {
 		if vacant {
 			data["vacant"] = true
 		}
-		o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, "USPAWNER", task, trace, data)
+		o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, o.ID("spawner"), task, trace, data)
+	}
+	// A failure from neither the award nor the Spawner is discarded
+	// (implementation §6, The root and the split Operator Channel).
+	o.publish(bus.SubjectTerminal(bus.TypeFailed, nm, topicOperator), bus.TypeFailed, "UOTHER", e.Subject, trace,
+		map[string]any{"topic": topicOperator, "failure_reason": "forged", "vacant": true, "metrics": someMetrics(0, 10)})
+	if next, _ := question(t, asked, 2*time.Second); next != nil {
+		t.Fatal("a forged failure opened the next attempt")
 	}
 	previous := e.Subject
 	for round, vacant := range []bool{false, true} {

@@ -425,6 +425,13 @@ func (c *collector) applyAnswer(ctx context.Context, traceID string, f fact, e *
 		}
 		return c.decide(ctx, traceID, *fz, decision)
 	case bus.TypeFailed:
+		// The awarded channel closes a round it did not answer, and the
+		// Spawner one no channel claimed (implementation §6, The root and the
+		// split Operator Channel).
+		if v := c.viewOf(traceID); f.Source != c.spawner && (v == nil || v.assignees[f.Task] != f.Source) {
+			log.Printf("tracing_collector: %s on %s comes from %s, neither its award nor the Spawner: discarded", f.Type, f.Task, f.Source)
+			return nil
+		}
 		if fz.FinalRound {
 			log.Printf("tracing_collector: the query %s of %s closed its final round without an answer: abandon", f.Task, traceID)
 			return c.decide(ctx, traceID, *fz, decisionAbandon)

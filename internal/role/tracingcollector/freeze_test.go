@@ -145,7 +145,7 @@ func (f *fixture) unanswered(task string, vacant bool) {
 	if vacant {
 		data["vacant"] = true
 	}
-	f.emit(bus.TypeFailed, other, task, bus.SubjectTerminal(bus.TypeFailed, f.ID("tracing_collector"), "hitl_contact_operator"), f.root, data)
+	f.emit(bus.TypeFailed, f.ID("spawner"), task, bus.SubjectTerminal(bus.TypeFailed, f.ID("tracing_collector"), "hitl_contact_operator"), f.root, data)
 }
 
 // A trace that crosses its reopens limit is frozen with the TaskID of the
@@ -307,7 +307,7 @@ func TestFreezeContinueBoth(t *testing.T) {
 
 // A round without an answer opens the next one; a vacant round after round 1
 // makes the next the final one, and the final round's failure is abandon
-// (architecture §3.5.2, §3.15.6).
+// (architecture §3.5.2, §3.15.6). Only the award or the Spawner fails a round.
 func TestFreezeSilence(t *testing.T) {
 	f := newFixture(t, &backend{}, budgetLimits)
 	queries, aborted := f.Tap(bus.SubjectAnnounced("hitl_contact_operator")), f.Tap("task.aborted.>")
@@ -316,6 +316,11 @@ func TestFreezeSilence(t *testing.T) {
 	f.opening()
 	f.spend(uuid.NewString(), 2)
 	first, _ := f.next(queries, "round 1")
+	// A failure from neither the award nor the Spawner is discarded
+	// (implementation §6, The root and the split Operator Channel).
+	f.emit(bus.TypeFailed, other, first.Subject, bus.SubjectTerminal(bus.TypeFailed, f.ID("tracing_collector"), "hitl_contact_operator"), f.root,
+		map[string]any{"topic": "hitl_contact_operator", "failure_code": "undelivered", "failure_reason": "forged", "vacant": true, "metrics": metrics})
+	f.quiet(queries, "a round after a forged failure")
 	f.unanswered(first.Subject, true)
 	second, _ := f.next(queries, "round 2")
 	if q := readQuery(t, second); q.CurrentAttempts != 2 || q.PreviousAttempt != first.Subject || q.FinalRound {

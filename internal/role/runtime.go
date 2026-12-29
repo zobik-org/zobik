@@ -50,6 +50,10 @@ const (
 	// reaches the tenant-wide pieces by their names verifies them with
 	// (implementation §6, The tenant CA, the link and the join code).
 	FileTenantCA = "tenant_ca.pem"
+	// FileSpawnerPub is the Spawner's platform identity, from which a requester
+	// of the operator's queries applies the close of a round no channel claimed
+	// (implementation §6, The root and the split Operator Channel).
+	FileSpawnerPub = "spawner.pub"
 
 	// DataDir is where a role with a data volume mounts it: the Context Store's content.
 	DataDir = "/var/lib/zobik-data"
@@ -255,6 +259,15 @@ func (rt *Runtime) TenantCA() ([]byte, error) {
 		return nil, fmt.Errorf("role: the tenant CA: %w", err)
 	}
 	return b, nil
+}
+
+// SpawnerID reads the Spawner's platform identity from the volume.
+func (rt *Runtime) SpawnerID() (string, error) {
+	b, err := os.ReadFile(filepath.Join(rt.dir, FileSpawnerPub))
+	if err != nil {
+		return "", fmt.Errorf("role: the Spawner's identity: %w", err)
+	}
+	return string(b), nil
 }
 
 // Account reads the network's account JWT from the volume and verifies it

@@ -86,6 +86,10 @@ type Role struct {
 	// tenant-wide pieces by their names (implementation §6, The tenant CA, the
 	// link and the join code).
 	TenantCA bool
+	// KnowsSpawner gives it the Spawner's identity, for a role that asks the
+	// operator: the Spawner closes a round of its query no channel claimed
+	// (implementation §6, The root and the split Operator Channel).
+	KnowsSpawner bool
 }
 
 // The defaults of the deployment parameters the context role enforces
@@ -121,7 +125,7 @@ var Roles = []Role{
 	// (architecture §3.2, implementation §1.2.6). Its consumer of the task
 	// family also brings it the cycle of trace_query (architecture §3.10).
 	{Unit: "tracing_collector", Scope: bus.TracingCollectorScope, Topic: "trace_query",
-		Args: []string{"--role=tracing_collector"}, NamesNetwork: true, WaitsFor: []string{"config"}, Data: true, TenantCA: true,
+		Args: []string{"--role=tracing_collector"}, NamesNetwork: true, WaitsFor: []string{"config"}, Data: true, TenantCA: true, KnowsSpawner: true,
 		Consumers: func(id string) []bus.Consumer {
 			return []bus.Consumer{
 				{Stream: "task", Name: id, Filters: []string{"task.>"}},
@@ -136,7 +140,7 @@ var Roles = []Role{
 	// Active Node Registry through docker_reader, and claims node_query
 	// (architecture §3.12, implementation §1.2.8, §6).
 	{Unit: "network_monitor", Scope: bus.NetworkMonitorScope, Topic: networkmonitor.Topic,
-		Consumers: networkmonitor.Consumers, ReadsEngine: true,
+		Consumers: networkmonitor.Consumers, ReadsEngine: true, KnowsSpawner: true,
 		Args: []string{"--role=network_monitor"}, WaitsFor: []string{"config", unitDockerReader}},
 	// The Spawner claims the operator's requests on the fleet and the Network
 	// Monitor's reviews, and provisions on the container engine; zobik init
@@ -263,6 +267,9 @@ func ensureRoles(ctx context.Context, e *Engine, n names, m *material, dir, imag
 		}
 		if r.TenantCA {
 			write = append(write, File{Path: role.FileTenantCA, Mode: 0o644, Data: tenantCA})
+		}
+		if r.KnowsSpawner {
+			write = append(write, File{Path: role.FileSpawnerPub, Mode: 0o644, Data: []byte(ids[unitSpawner])})
 		}
 		if r.Unit == unitSecrets {
 			store, err := secretsFiles(dir, ids["channel_user"])

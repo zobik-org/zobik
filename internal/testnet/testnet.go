@@ -101,6 +101,13 @@ func New(t *testing.T, edit func(globalconfig.Values)) *Net {
 			consumers = append(consumers, r.Consumers(id)...)
 		}
 	}
+	for _, r := range deploy.Roles {
+		if r.KnowsSpawner {
+			if err := os.WriteFile(filepath.Join(n.dirs[r.Unit], role.FileSpawnerPub), []byte(n.ID("spawner")), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	if err := bus.EnsureConsumers(ctx, n.Console, consumers); err != nil {
 		t.Fatal(err)
 	}
