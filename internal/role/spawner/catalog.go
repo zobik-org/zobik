@@ -329,8 +329,9 @@ func (p strategy) order(cs []candidate) []candidate {
 }
 
 // excluded reports whether the entry's floor history records an archiving for
-// notice_provenance or memory_exceeded: bringing it up again is an operator's
-// node_provision (architecture §3.13.2).
+// notice_provenance or memory_exceeded, or its reservation-raise key is stamped
+// with remove: bringing it up again is an operator's node_provision
+// (architecture §3.13.2).
 func (s *spawner) excluded(ctx context.Context, cat Catalog, digest string) (bool, error) {
 	rows, err := cat.Records(ctx, floorPrefix+digest+":", s.o.Network)
 	if err != nil {
@@ -342,7 +343,7 @@ func (s *spawner) excluded(ctx context.Context, cat Catalog, digest string) (boo
 			return true, nil
 		}
 	}
-	return false, nil
+	return s.removedByGrowth(ctx, cat, digest)
 }
 
 // decimals is similarity_precision_decimals of the snapshot the announcement

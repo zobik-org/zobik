@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"time"
 
 	"zobik.org/zobik/internal/claim"
 	"zobik.org/zobik/internal/role/catalog"
@@ -25,27 +24,18 @@ type memoryRecord struct {
 	MemoryRequired int64 `json:"memory_required"`
 }
 
-// memoryGrowth is the reservation-raise key: the reservation a death asked
-// for, above memory_auto_share of the capacity, and since when; task_id is the
-// memory_growth query that holds it, absent while nobody asks it
-// (architecture §3.13.10, §3.15.7).
-type memoryGrowth struct {
-	MemoryRequired int64     `json:"memory_required"`
-	Since          time.Time `json:"since"`
-	TaskID         string    `json:"task_id,omitempty"`
-}
-
 // raise resolves a memory_exhausted (architecture §3.13.10): it multiplies by
 // memory_growth_factor the reservation N runs with and raises the entry's
 // effective reservation to that value if it is lower. Above the capacity it
-// archives N with memory_exceeded, without asking; while the
-// reservation-raise key is stamped, the reviews of the entry's deaths close
-// no_action; above memory_auto_share of the capacity, it stamps the key and N
-// keeps running; otherwise it replaces N with another instance of the entry
-// at N's floor, evicting if it does not fit, and archives N when it is
-// ready, like narrowing. An instance that runs below an effective
-// reservation another death already raised is replaced with it, without
-// raising it again.
+// archives N with memory_exceeded, without asking, and so it does while the
+// reservation-raise key is stamped with remove; while the key holds a question,
+// the reviews of the entry's deaths close no_action; above memory_auto_share
+// of the capacity, it asks and N keeps running; otherwise it replaces N with
+// another instance of the entry at N's floor, evicting if it does not fit, and
+// archives N when it is ready, like narrowing. An instance that runs below an
+// effective reservation another death already raised is replaced with it,
+// without raising it again. An N with a slot only the operator associates is
+// not replaced: the raised reservation waits for their node_provision.
 func (s *spawner) raise(ctx context.Context, cat Catalog, a *claim.Assignment, req reviewRequest, fleet []Running, n Running) (outcome, error) {
 	head := s.head.Load()
 	p, err := readStrategy(head)
@@ -89,39 +79,58 @@ func (s *spawner) raise(ctx context.Context, cat Catalog, a *claim.Assignment, r
 		log.Printf("spawner: %s on %s: %d MB does not fit in the fleet's %d MB", a.TaskID, n.NodeID, target+sidecar, capacity)
 		return s.archiveReviewed(ctx, cat, a, n, triggerMemoryExceeded, false)
 	}
-	if raises {
-		// The raise is a question while the key holds it.
-		var growth memoryGrowth
-		_, asked, err := cat.Record(ctx, s.o.Network, memoryGrowthPrefix+n.ArtifactRef, &growth)
-		if err != nil {
-			return outcome{}, err
-		}
-		if asked {
-			return s.noAction(ReasonMemoryGrowth), nil
-		}
+	growth, err := s.readGrowth(ctx, cat, n.ArtifactRef)
+	if err != nil {
+		return outcome{}, err
 	}
-	if raises && capacity > 0 && float64(target+sidecar) > autoShare*float64(capacity) {
-		// Until the memory_growth query, the key is stamped without a TaskID
-		// (development decision of the stage).
-		err := cat.PutRecord(ctx, s.o.Network, memoryGrowthPrefix+n.ArtifactRef,
-			memoryGrowth{MemoryRequired: target, Since: time.Now().UTC()}, catalog.Write{IfAbsent: true})
-		if err != nil && !errors.Is(err, catalog.ErrPrecondition) {
+	within := capacity <= 0 || float64(target+sidecar) <= autoShare*float64(capacity)
+	if growth != nil && growth.Decision == decisionRemove {
+		if !within || growth.Question != nil {
+			log.Printf("spawner: %s on %s: the entry's reservation-raise key is stamped with remove", a.TaskID, n.NodeID)
+			return s.archiveReviewed(ctx, cat, a, n, triggerMemoryExceeded, false)
+		}
+		// The condition cleared: the reservation no longer needs asking.
+		if err := s.deleteGrowth(ctx, cat, growth); err != nil {
 			return outcome{}, err
 		}
-		log.Printf("spawner: %s on %s: %d MB is above memory_auto_share", a.TaskID, n.NodeID, target+sidecar)
+		growth = nil
+	}
+	if raises && growth != nil && growth.Question != nil {
 		return s.noAction(ReasonMemoryGrowth), nil
 	}
-	if only, err := s.operatorSlot(n); err != nil {
+	only, err := s.operatorSlot(n)
+	if err != nil {
 		return outcome{}, err
-	} else if only {
-		return s.noAction(ReasonOperatorSlot), nil
+	}
+	if raises && !within {
+		if err := s.askGrowth(ctx, cat, req, n, growth, growthFacts{
+			effective: effective.MemoryRequired, target: target, capacity: capacity, sidecar: sidecar,
+			autoShare: autoShare, operatorSlot: only,
+		}); err != nil {
+			return outcome{}, err
+		}
+		log.Printf("spawner: %s on %s: %d MB is above memory_auto_share: asking the operator", a.TaskID, n.NodeID, target+sidecar)
+		return s.noAction(ReasonMemoryGrowth), nil
 	}
 	if raises {
 		if err := s.writeReservation(ctx, cat, n.ArtifactRef, revision, found, target); err != nil {
 			return outcome{}, err
 		}
 	}
+	if only {
+		return s.noAction(ReasonOperatorSlot), nil
+	}
+	maturing := marked[n.NodeID] && p.maturing(readSignals(req.Signals), req.TopicAssignments)
+	return s.replaceRaised(ctx, cat, a, fleet, n, target, maturing)
+}
 
+// replaceRaised replaces N with another instance of its entry at N's floor and
+// with the entry's effective reservation, target, and archives N; maturing
+// says the replacement inherits N's candidate mark. a is the review, nil when
+// an answer to memory_growth asks for it. Without room it closes no_action,
+// and N keeps running.
+func (s *spawner) replaceRaised(ctx context.Context, cat Catalog, a *claim.Assignment, fleet []Running, n Running, target int64, maturing bool) (outcome, error) {
+	_, sidecar := s.o.Driver.Capacity()
 	// An instance at N's floor with the reservation is the one a review that
 	// came back brought up, and N is archived without another.
 	id := ""
@@ -140,13 +149,23 @@ func (s *spawner) raise(ctx context.Context, cat Catalog, a *claim.Assignment, r
 		}
 		id = node.ID
 	}
-	if marked[n.NodeID] && p.maturing(readSignals(req.Signals), req.TopicAssignments) {
+	if maturing {
 		if err := s.mark(ctx, cat, id, n.Topic); err != nil {
 			return outcome{}, err
 		}
 	}
-	log.Printf("spawner: %s on %s: replaced with %d MB as %s", a.TaskID, n.NodeID, target, id)
+	log.Printf("spawner: %s replaced with %d MB as %s", n.NodeID, target, id)
 	return s.archiveReviewed(ctx, cat, a, n, triggerMemoryExhausted, false)
+}
+
+// reserve raises the entry's effective reservation to target, if it is lower.
+func (s *spawner) reserve(ctx context.Context, cat Catalog, digest string, target int64) error {
+	var current memoryRecord
+	revision, found, err := cat.Record(ctx, s.o.Network, memoryPrefix+digest, &current)
+	if err != nil || (found && current.MemoryRequired >= target) {
+		return err
+	}
+	return s.writeReservation(ctx, cat, digest, revision, found, target)
 }
 
 // writeReservation raises the entry's effective reservation to target,

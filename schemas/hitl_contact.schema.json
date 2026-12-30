@@ -10,7 +10,7 @@
       "type": "string"
     },
     "scope": {
-      "description": "Known values: trace, network, niche, audience, egress, call (architecture §3.5.2).",
+      "description": "Known values: trace, network, niche, entry, audience, egress, call (architecture §3.5.2).",
       "type": "string"
     },
     "since": {

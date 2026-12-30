@@ -67,8 +67,8 @@ func (s *spawner) closeVacantQuery(ctx context.Context, ann *bus.Event, topic st
 // unreachable stamps the key of the audience without a channel when what the
 // vacant round lacked is the channel: no row of the Active Node Registry
 // carries its topic or, in operator and user, the vacant round is the final
-// one, the round their deployment channel waits for the person in. Its notice
-// enters with La contención (architecture §3.13.2).
+// one, the round their deployment channel waits for the person in. Creating the
+// key broadcasts audience_unreachable (architecture §3.13.2, §3.15.7).
 func (s *spawner) unreachable(ctx context.Context, ann *bus.Event, topic string) {
 	audience := strings.TrimPrefix(topic, signing.HITLPrefix)
 	if deploymentAudiences[audience] {
@@ -99,8 +99,12 @@ func (s *spawner) unreachable(ctx context.Context, ann *bus.Event, topic string)
 		log.Printf("spawner: stamping the audience %s: %v", audience, err)
 		return
 	}
-	err = cat.PutRecord(ctx, s.o.Network, audiencePrefix+audience, audienceKey{Since: time.Now().UTC()}, catalog.Write{IfAbsent: true})
-	if err != nil && !errors.Is(err, catalog.ErrPrecondition) {
+	since := time.Now().UTC()
+	err = cat.PutRecord(ctx, s.o.Network, audiencePrefix+audience, audienceKey{Since: since}, catalog.Write{IfAbsent: true})
+	switch {
+	case err == nil:
+		s.warn(ctx, kindAudienceUnreachable, audiencePrefix+audience, since, map[string]any{"audience": audience})
+	case !errors.Is(err, catalog.ErrPrecondition):
 		log.Printf("spawner: stamping the audience %s: %v", audience, err)
 		s.vmu.Lock()
 		delete(s.audiences, audience)

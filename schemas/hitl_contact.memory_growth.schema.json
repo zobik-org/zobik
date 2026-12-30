@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://zobik.org/schemas/hitl_contact.memory_growth.schema.json",
+  "description": "The query the Spawner opens on hitl_contact_operator when the reservation a death by memory asks for exceeds memory_auto_share of the fleet's capacity (architecture §3.13.10, §3.15.7).",
+  "type": "object",
+  "required": ["kind", "scope", "since", "options", "outcome_if_silent", "evidence", "details"],
+  "properties": {
+    "kind": {"description": "memory_growth.", "type": "string"},
+    "scope": {"description": "entry.", "type": "string"},
+    "since": {"description": "When the death that asked for the reservation was reviewed.", "type": "string", "format": "date-time"},
+    "options": {
+      "description": "raise and remove.",
+      "type": "array",
+      "items": {"type": "string"}
+    },
+    "outcome_if_silent": {"description": "remove.", "type": "string"},
+    "evidence": {
+      "type": "object",
+      "required": ["memory_kills", "topic_assignments"],
+      "properties": {
+        "memory_kills": {"description": "The deaths of the node for exceeding its reservation within evidence_staleness (architecture §3.12.2).", "type": "integer", "minimum": 0},
+        "usage_share": {"description": "Of the last usage_window assignments on the node's topic, the fraction it won; absent while the window is incomplete (architecture §3.12.2).", "type": "number", "minimum": 0, "maximum": 1},
+        "topic_assignments": {"description": "The niche's volume: the assignments granted on its topic since the node entered the roster (architecture §3.12.3).", "type": "integer", "minimum": 0}
+      }
+    },
+    "details": {
+      "description": "The decision's data (architecture §3.15.7). Memory is in MB.",
+      "type": "object",
+      "required": ["topic", "artifact_ref", "node_id", "memory_required", "memory_requested", "sidecar_memory", "fleet_capacity", "memory_auto_share", "operator_slot"],
+      "properties": {
+        "topic": {"description": "The node's topic.", "type": "string"},
+        "artifact_ref": {"description": "The entry.", "type": "string"},
+        "node_id": {"description": "The node that died.", "type": "string"},
+        "memory_required": {"description": "The entry's effective reservation, that of its Logic Container.", "type": "integer", "minimum": 0},
+        "memory_requested": {"description": "The reservation raise gives its Logic Container.", "type": "integer", "minimum": 0},
+        "sidecar_memory": {"description": "What the Integration Sidecar adds to either one; the node as a whole is what memory_auto_share bounds.", "type": "integer", "minimum": 0},
+        "fleet_capacity": {"description": "The fleet's capacity.", "type": "integer", "minimum": 0},
+        "memory_auto_share": {"description": "The fraction of the capacity up to which the network raises a reservation without asking.", "type": "number"},
+        "operator_slot": {"description": "The node has a slot only the operator associates (architecture §3.16.3): with raise it keeps its current reservation until a node_provision replaces it.", "type": "boolean"}
+      }
+    }
+  }
+}

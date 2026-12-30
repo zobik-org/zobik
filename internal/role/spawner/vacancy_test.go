@@ -304,6 +304,9 @@ func TestEviction(t *testing.T) {
 	if !f.cat.has("capacity_pressure") {
 		t.Error("the capacity pressure was not stamped")
 	}
+	if d := f.notice("fleet_capacity_pressure", "capacity_pressure"); d["evictions"] != 1.0 || d["fleet_capacity"] != float64(2*nodeMB) {
+		t.Errorf("the notice %v", d)
+	}
 
 	// UNODE1 never got a task, so it counts its provisioning: UNEW goes first.
 	// Busy, UNEW stays and UNODE1 goes.
@@ -315,6 +318,7 @@ func TestEviction(t *testing.T) {
 	if got := f.driver.decommissioned; len(got) != 2 || got[1] != "UNODE1" {
 		t.Errorf("evicted %v", got)
 	}
+	f.noNotice()
 
 	// The lease of an award nobody renews lasts a task_lease_ttl.
 	f.award(uuid.NewString(), "UNEW", "other")
@@ -335,11 +339,66 @@ func TestStoragePressure(t *testing.T) {
 	if !eventually(t, 10*time.Second, func() bool { return f.cat.has("storage_pressure") }) {
 		t.Fatal("the storage pressure was not stamped")
 	}
+	if d := f.notice("artifact_storage_pressure", "storage_pressure"); d["occupied"] != 90.0 || d["capacity"] != 100.0 || d["since"] == nil {
+		t.Errorf("the notice %v", d)
+	}
+	time.Sleep(2500 * time.Millisecond) // two renewals
+	f.noNotice()
 	f.cat.mu.Lock()
 	f.cat.occupied = 10
 	f.cat.mu.Unlock()
 	if !eventually(t, 10*time.Second, func() bool { return !f.cat.has("storage_pressure") }) {
 		t.Error("the storage pressure was not deleted")
+	}
+}
+
+// notice waits for the next notice on network_risk, of kind and about key, and
+// returns its details.
+func (f *fixture) notice(kind, key string) map[string]any {
+	f.T.Helper()
+	select {
+	case m := <-f.notices:
+		var e bus.Event
+		json.Unmarshal(m.Data, &e)
+		var d struct {
+			Kind    string         `json:"kind"`
+			Details map[string]any `json:"details"`
+		}
+		json.Unmarshal(e.Data, &d)
+		if d.Kind != kind || e.Subject != key || e.TraceParent != "" {
+			f.T.Fatalf("the notice %s on %s, traceparent %q", d.Kind, e.Subject, e.TraceParent)
+		}
+		return d.Details
+	case <-time.After(10 * time.Second):
+		f.T.Fatalf("no notice %s", kind)
+		return nil
+	}
+}
+
+// noNotice fails if a notice on network_risk is waiting to be read.
+func (f *fixture) noNotice() {
+	f.T.Helper()
+	time.Sleep(300 * time.Millisecond)
+	if len(f.notices) > 0 {
+		f.T.Errorf("another notice: %s", (<-f.notices).Data)
+	}
+}
+
+// The capacity-pressure key outlives a restart: what was evicted before it is
+// unknown, so the window without evictions counts from the start (architecture
+// §3.13.10, implementation §1.2.4).
+func TestCapacityPressureRestart(t *testing.T) {
+	f := newVacancy(t, func(v globalconfig.Values) {
+		testnet.Set(v, map[string]any{"eviction_pressure_window": 4000})
+	})
+	f.cat.PutRecord(f.Ctx, network, "capacity_pressure", map[string]any{"since": time.Now().UTC(), "evictions": 7}, catalog.Write{})
+	f.restart()
+	time.Sleep(2500 * time.Millisecond) // two renewals
+	if !f.cat.has("capacity_pressure") {
+		t.Fatal("the restart deleted the key")
+	}
+	if !eventually(t, 10*time.Second, func() bool { return !f.cat.has("capacity_pressure") }) {
+		t.Error("a window without evictions does not delete the key")
 	}
 }
 
@@ -386,6 +445,11 @@ func TestVacantQuery(t *testing.T) {
 	if !eventually(t, 5*time.Second, func() bool { return f.cat.has("audience:user") }) {
 		t.Error("user's final round vacant does not stamp its key")
 	}
+	if d := f.notice("audience_unreachable", "audience:user"); d["audience"] != "user" {
+		t.Errorf("the notice %v", d)
+	}
+	f.failure(f.announceQuery("hitl_contact_user", 3, true), 10*time.Second)
+	f.noNotice()
 
 	// An audience with a channel in the fleet is not stamped; without one it is.
 	f.runs("channel-finance", "hitl_contact_finance", "sha256:finance", time.Now())

@@ -429,7 +429,7 @@ function renderLibrary() {
     const marks = [];
     if (e.veto_mark) marks.push("vetoed");
     if (e.deletion_mark) marks.push("image deleted");
-    if (e.memory_growth) marks.push("needs more memory");
+    if (e.memory_growth) marks.push(e.memory_growth.decision === "remove" ? "removed for its memory" : "needs more memory");
     const seeded = e.acquisition?.provenance === "seeded";
     const facts = [
       ["Artifact", e.artifact_ref],
@@ -572,10 +572,17 @@ function renderStatus() {
       el("button", { class: "link", onclick: () => showView("config") }, "Open the configuration")));
   }
   for (const e of (lib?.entries || []).filter((e) => e.memory_growth)) {
+    if (e.memory_growth.decision === "remove") {
+      items.push(el("li", {},
+        el("strong", {}, `The network no longer brings up a node of ${e.topic} on its own. `),
+        `It needs ${e.memory_growth.memory_required} MB, above the share of the fleet the network raises without asking, and the question closed with its removal. `,
+        "Provisioning the entry from the library brings it back with that memory."));
+      continue;
+    }
     items.push(el("li", {},
       el("strong", {}, `${e.topic} needs more memory than the network gives it on its own. `),
       `Its node died for exceeding its reservation, and the next one needs ${e.memory_growth.memory_required} MB, above the share of the fleet the network raises without asking, since ${since(e.memory_growth.since)}. `,
-      "Meanwhile the node keeps running with its current reservation and loses the tasks that need more. Removing it leaves the topic vacant."));
+      "Meanwhile the node keeps running with its current reservation and loses the tasks that need more. The question is in the work area; without an answer, the node is removed."));
   }
   for (const a of c?.audiences || []) {
     items.push(el("li", {},

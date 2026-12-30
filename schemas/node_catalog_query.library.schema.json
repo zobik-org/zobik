@@ -53,13 +53,14 @@
           "deletion_mark": {"description": "Its image is deleted or being deleted (architecture §3.13.8).", "type": "boolean"},
           "veto_mark": {"description": "The answering network vetoed the artifact (architecture §3.13.8).", "type": "boolean"},
           "memory_growth": {
-            "description": "The answering network's reservation-raise key, absent if the Catalog does not hold it: the reservation of the Logic Container a death asked for, in MB, above memory_auto_share of the capacity, since when, and the memory_growth query that holds it, absent while nobody asks it (architecture §3.13.10, §3.15.7).",
+            "description": "The answering network's reservation-raise key, absent if the Catalog does not hold it: the reservation of the Logic Container a death asked for, in MB, above memory_auto_share of the capacity, since when, the attempt of the memory_growth query that holds it, and the decision that closed it: with remove, the entry comes back only through node_provision (architecture §3.13.10, §3.15.7).",
             "type": "object",
             "required": ["memory_required", "since"],
             "properties": {
               "memory_required": {"type": "integer", "minimum": 0},
               "since": {"type": "string", "format": "date-time"},
-              "task_id": {"type": "string"}
+              "task_id": {"type": "string"},
+              "decision": {"description": "raise or remove; absent while the query is open.", "type": "string"}
             }
           },
           "present_in": {
