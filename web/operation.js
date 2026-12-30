@@ -662,8 +662,10 @@ function renderQuestion(q) {
     const since = d.since && !Number.isNaN(Date.parse(d.since)) ? new Date(d.since).toLocaleString() : d.since;
     const facts = [["Scope", d.scope], ["Since", since]].filter(([, v]) => v);
     if (facts.length) li.append(el("dl", { class: "facts" }, ...facts.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))])));
-    const evidence = d.evidence ?? d.details;
-    if (evidence !== undefined) li.append(el("pre", {}, JSON.stringify(evidence, null, 2)));
+    // The details name what the question is about; the evidence supports it.
+    for (const facts of [d.details, d.evidence]) {
+      if (facts !== undefined) li.append(el("pre", {}, JSON.stringify(facts, null, 2)));
+    }
   }
   if (q.outcome_if_silent) li.append(el("div", { class: "state" }, `If nobody answers: ${q.outcome_if_silent}.`));
   if (q.final_round) li.append(el("div", { class: "state" }, "Last round: it is not asked again."));

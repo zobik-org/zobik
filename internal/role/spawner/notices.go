@@ -30,7 +30,8 @@ func eventID(what, of string) string {
 
 // notify broadcasts a notice on network_risk, whose subject is the Catalog key
 // that backs it; it has network scope and belongs to no trace (architecture
-// §3.15.7).
+// §3.15.7). It has its own bound: whoever calls may hold the fleet for a whole
+// act.
 func (s *spawner) notify(ctx context.Context, id, kind, key string, details map[string]any) error {
 	e, err := bus.NewEvent(bus.TypeNotice, s.rt.ID, key, map[string]any{"topic": topicNetworkRisk, "kind": kind, "details": details})
 	if err != nil {
@@ -41,6 +42,8 @@ func (s *spawner) notify(ctx context.Context, id, kind, key string, details map[
 	if err := e.ValidateTopic(); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
 	return bus.Publish(ctx, s.js, bus.SubjectNotice(topicNetworkRisk), e)
 }
 

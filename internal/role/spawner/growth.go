@@ -14,6 +14,7 @@ import (
 
 	"zobik.org/zobik/internal/bus"
 	"zobik.org/zobik/internal/claim"
+	"zobik.org/zobik/internal/globalconfig"
 	"zobik.org/zobik/internal/role"
 	"zobik.org/zobik/internal/role/catalog"
 	"zobik.org/zobik/internal/signing"
@@ -64,13 +65,17 @@ type growthQuestion struct {
 	Attempts        int    `json:"attempts"`
 	PreviousAttempt string `json:"previous_attempt,omitempty"`
 	FinalRound      bool   `json:"final_round,omitempty"`
-	// OpenedAt is when the attempt was written, and Announced says it went out.
+	// OpenedAt is when the attempt was written and, once Announced, when it
+	// went out.
 	OpenedAt  time.Time `json:"opened_at"`
 	Announced bool      `json:"announced,omitempty"`
 	// Assignee is the channel the Task Broker awarded the attempt to.
-	Assignee string         `json:"assignee,omitempty"`
-	Evidence map[string]any `json:"evidence"`
-	Details  map[string]any `json:"details"`
+	Assignee string `json:"assignee,omitempty"`
+	// Provisioned says the operator brought the entry back before its remove
+	// was applied.
+	Provisioned bool           `json:"provisioned,omitempty"`
+	Evidence    map[string]any `json:"evidence"`
+	Details     map[string]any `json:"details"`
 }
 
 // growthRecord is a reservation-raise key as it was read.
@@ -113,11 +118,16 @@ func (s *spawner) removedByGrowth(ctx context.Context, cat Catalog, digest strin
 
 // provisionedAgain deletes a key stamped with remove once the operator brought
 // the entry back (architecture §3.13.10). One whose removal is not applied yet
-// stays.
+// is deleted when it is.
 func (s *spawner) provisionedAgain(ctx context.Context, cat Catalog, digest string) {
 	r, err := s.readGrowth(ctx, cat, digest)
-	if err == nil && r != nil && r.Decision == decisionRemove && r.Question == nil {
-		err = s.deleteGrowth(ctx, cat, r)
+	if err == nil && r != nil && r.Decision == decisionRemove {
+		if r.Question == nil {
+			err = s.deleteGrowth(ctx, cat, r)
+		} else {
+			r.Question.Provisioned = true
+			err = s.writeGrowth(ctx, cat, r)
+		}
 	}
 	if err != nil {
 		log.Printf("spawner: clearing the reservation-raise key of %s: %v", digest, err)
@@ -209,19 +219,24 @@ func (s *spawner) growthStep(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	s.keepAsked(open)
 	var errs []error
 	for _, r := range open {
-		q := r.Question
+		lost := false
+		if r.Decision == "" && r.Question.Announced {
+			if lost, err = s.lostClose(ctx, r.Question); err != nil {
+				errs = append(errs, fmt.Errorf("%s: %w", r.digest, err))
+				continue
+			}
+		}
 		switch {
 		case r.Decision != "":
 			err = s.applyGrowth(ctx, cat, r)
-		case !q.Announced:
+		case !r.Question.Announced:
 			err = s.announceGrowth(ctx, cat, r)
-		case time.Since(q.OpenedAt) > 2*s.head.Load().Duration("hitl_response_window"):
-			// A close that never came is lost: the round is asked again
-			// (implementation §1.2.4).
+		case lost:
 			log.Printf("spawner: the memory_growth query %s did not close: asking again", r.TaskID)
-			err = s.nextGrowth(ctx, cat, r, q.FinalRound)
+			err = s.nextGrowth(ctx, cat, r, r.Question.FinalRound)
 		default:
 			continue
 		}
@@ -230,6 +245,44 @@ func (s *spawner) growthStep(ctx context.Context) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// lostClose reports whether the attempt has been open for twice the
+// hitl_response_window its trace pinned, which is the one its channel waits:
+// its close is lost. What arrived while the role was down is still to be read,
+// so the time counts from the start at the earliest (implementation §1.2.4).
+func (s *spawner) lostClose(ctx context.Context, q *growthQuestion) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	rec, err := globalconfig.Version(ctx, s.js, q.Root.ConfigVersion)
+	if err != nil {
+		return false, err
+	}
+	from := q.OpenedAt
+	if s.started.After(from) {
+		from = s.started
+	}
+	return time.Since(from) > 2*rec.Duration("hitl_response_window"), nil
+}
+
+// keepAsked keeps the attempts of the open keys. Only the loop announces, and
+// it reads the keys before, so an attempt that went out is among them.
+func (s *spawner) keepAsked(open []*growthRecord) {
+	asked := map[string]bool{}
+	for _, r := range open {
+		asked[r.TaskID] = true
+	}
+	s.mu.Lock()
+	s.asked = asked
+	s.mu.Unlock()
+}
+
+// mayBeAsked reports whether taskID can be an attempt of its own, which until
+// the loop first reads the keys is any.
+func (s *spawner) mayBeAsked(taskID string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.asked == nil || s.asked[taskID]
 }
 
 // openGrowths are the keys with a question open or a decision to apply.
@@ -296,7 +349,7 @@ func (s *spawner) announceGrowth(ctx context.Context, cat Catalog, r *growthReco
 	if err := bus.Publish(ctx, s.js, bus.SubjectAnnounced(topicOperator), e); err != nil {
 		return err
 	}
-	q.Announced = true
+	q.Announced, q.OpenedAt = true, time.Now().UTC()
 	return s.writeGrowth(ctx, cat, r)
 }
 
@@ -313,8 +366,12 @@ func (s *spawner) nextGrowth(ctx context.Context, cat Catalog, r *growthRecord, 
 	return nil
 }
 
-// growthOf is the key whose open attempt is taskID, nil if there is none.
+// growthOf is the key whose open attempt is taskID, nil if there is none. The
+// queries of other requesters do not reach the Catalog.
 func (s *spawner) growthOf(ctx context.Context, taskID string) (Catalog, *growthRecord, error) {
+	if !s.mayBeAsked(taskID) {
+		return nil, nil, nil
+	}
 	cat, err := s.o.Catalog(ctx)
 	if errors.Is(err, ErrNoCatalog) {
 		return nil, nil, nil
@@ -397,7 +454,7 @@ func (s *spawner) growthClosed(ctx context.Context, e *bus.Event, delivery uint6
 // applyGrowth executes a decision and closes the question's root. Either one
 // leaves the entry with the requested reservation. raise replaces N and
 // deletes the key; remove archives N with memory_exceeded and leaves the key
-// stamped. An N that already left has nothing to replace or archive
+// stamped, unless the operator already brought the entry back. An N that already left has nothing to replace or archive
 // (architecture §3.13.10). A failure leaves it for the next cycle, and so does
 // an act in progress.
 func (s *spawner) applyGrowth(ctx context.Context, cat Catalog, r *growthRecord) error {
@@ -419,15 +476,15 @@ func (s *spawner) applyGrowth(ctx context.Context, cat Catalog, r *growthRecord)
 				return err
 			}
 		} else if err := s.raiseAnswered(ctx, cat, fleet, n, r.MemoryRequired); err != nil {
-			// N keeps running below its entry's reservation, and its next
-			// review replaces it.
-			log.Printf("spawner: %s keeps its reservation for now: %v", n.NodeID, err)
+			return err
 		}
 	}
-	if err := r.Question.Root.Close(ctx, s.js, s.rt.ID); err != nil {
+	closeCtx, cancel := context.WithTimeout(ctx, opTimeout)
+	defer cancel()
+	if err := r.Question.Root.Close(closeCtx, s.js, s.rt.ID); err != nil {
 		return err
 	}
-	if r.Decision == decisionRaise {
+	if r.Decision == decisionRaise || r.Question.Provisioned {
 		return s.deleteGrowth(ctx, cat, r)
 	}
 	r.Question = nil
@@ -436,12 +493,15 @@ func (s *spawner) applyGrowth(ctx context.Context, cat Catalog, r *growthRecord)
 
 // raiseAnswered replaces N with the raised reservation, unless it has a slot
 // only the operator associates: that one waits for a node_provision
-// (architecture §3.13.4, §3.13.10).
+// (architecture §3.13.4, §3.13.10). Without room, or if the replacement is
+// refused, N keeps running below its entry's reservation, and its next review
+// replaces it.
 func (s *spawner) raiseAnswered(ctx context.Context, cat Catalog, fleet []Running, n Running, target int64) error {
 	if only, err := s.operatorSlot(n); err != nil {
 		return err
 	} else if only {
-		return errors.New("only a node_provision of the operator replaces it")
+		log.Printf("spawner: %s keeps its reservation: only a node_provision of the operator replaces it", n.NodeID)
+		return nil
 	}
 	p, err := readStrategy(s.head.Load())
 	if err != nil {
@@ -460,7 +520,7 @@ func (s *spawner) raiseAnswered(ctx context.Context, cat Catalog, fleet []Runnin
 	}
 	out, err := s.replaceRaised(ctx, cat, nil, fleet, n, target, maturing)
 	if err == nil && out.Data["action"] != ActionArchived {
-		err = fmt.Errorf("%v", out.Data)
+		log.Printf("spawner: %s keeps its reservation for now: %v", n.NodeID, out.Data)
 	}
 	return err
 }

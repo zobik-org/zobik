@@ -3,10 +3,13 @@ package spawner_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
+	"maps"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 
@@ -337,6 +340,140 @@ func TestMemoryGrowthLostClose(t *testing.T) {
 	first, _ := g.attempt()
 	if _, d := g.attempt(); d["previous_attempt"] != first.Subject || d["current_attempts"] != 2.0 {
 		t.Errorf("the second attempt %v", d)
+	}
+}
+
+// The time of a lost close counts at the earliest from the Spawner's start,
+// with the window the question's trace pinned: an old attempt still takes its
+// answer after a restart and after the window is edited (implementation §1.2.4).
+func TestMemoryGrowthLateAnswer(t *testing.T) {
+	g := newGrowth(t)
+	decisions := g.operator()
+	g.node("UNDER", under, 0.5, nil)
+	g.asks()
+	first, _ := g.attempt()
+	if !eventually(t, 10*time.Second, func() bool { k, _ := g.key(); return k.Question["assignee"] != nil }) {
+		t.Fatal("the award was not kept")
+	}
+
+	js := g.Console
+	head, rev, err := globalconfig.Head(g.Ctx, js)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := globalconfig.NextVersion(head.ConfigVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := maps.Clone(head.Values)
+	values["hitl_response_window"] = json.RawMessage("1000")
+	if err := globalconfig.Publish(g.Ctx, js, rev, globalconfig.Record{
+		ConfigVersion: next, PublishedAt: time.Now().UTC(), AuthorizedBy: globalconfig.AuthorizedByOperator, Values: values,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	g.cat.Record(g.Ctx, network, "memory_growth:"+under, &raw)
+	raw["question"].(map[string]any)["opened_at"] = time.Now().Add(-72 * time.Hour)
+	g.cat.PutRecord(g.Ctx, network, "memory_growth:"+under, raw, catalog.Write{})
+	g.restart()
+
+	time.Sleep(8 * time.Second) // twice the edited window and a cycle of the loop
+	if k, _ := g.key(); k.TaskID != first.Subject {
+		t.Fatalf("it was asked again: %+v", k)
+	}
+	decisions <- "raise"
+	if !eventually(t, 15*time.Second, func() bool { _, ok := g.key(); return !ok }) || g.running("UNDER") {
+		t.Error("the answer was not applied")
+	}
+}
+
+// The time of an attempt counts from its announcement, not from the write of
+// its key (implementation §1.2.4).
+func TestMemoryGrowthLateAnnouncement(t *testing.T) {
+	g := newGrowth(t)
+	g.operator()
+	g.node("UNDER", under, 0.5, nil)
+	old := time.Now().Add(-72 * time.Hour).UTC()
+	g.cat.PutRecord(g.Ctx, network, "memory_growth:"+under, map[string]any{
+		"memory_required": 512, "since": old, "task_id": uuid.NewString(),
+		"question": map[string]any{
+			"root": claim.OpenRoot(globalconfig.V0Version, operatorTopic), "node_id": "UNDER", "attempts": 1, "opened_at": old,
+			"evidence": map[string]any{"memory_kills": 1, "topic_assignments": 1},
+			"details": map[string]any{
+				"topic": "pick", "artifact_ref": under, "node_id": "UNDER", "memory_required": 256, "memory_requested": 512,
+				"sidecar_memory": 32, "fleet_capacity": 1700, "memory_auto_share": 0.25, "operator_slot": false,
+			},
+		},
+	}, catalog.Write{})
+	g.attempt()
+	if !eventually(t, 5*time.Second, func() bool {
+		k, _ := g.key()
+		at, _ := k.Question["opened_at"].(string)
+		opened, _ := time.Parse(time.RFC3339Nano, at)
+		return time.Since(opened) < time.Minute
+	}) {
+		k, _ := g.key()
+		t.Errorf("the attempt counts from %v", k.Question["opened_at"])
+	}
+}
+
+// A raise that fails halfway keeps its key, and a later cycle finishes it with
+// the replacement already up (architecture §3.13.10).
+func TestMemoryGrowthRaiseRetried(t *testing.T) {
+	g := newGrowth(t)
+	decisions := g.operator()
+	g.node("UNDER", under, 0.5, nil)
+	g.asks()
+	g.attempt()
+	stick := func(err error) {
+		g.driver.mu.Lock()
+		g.driver.stuck = err
+		g.driver.mu.Unlock()
+	}
+	stick(errors.New("the engine does not answer"))
+	decisions <- "raise"
+	if !eventually(t, 15*time.Second, func() bool { return g.driver.actCount() == 1 }) {
+		t.Fatal("the replacement did not come up")
+	}
+	time.Sleep(500 * time.Millisecond)
+	if k, ok := g.key(); !ok || k.Decision != "raise" || !g.running("UNDER") {
+		t.Fatalf("after the failure: %v %+v", ok, k)
+	}
+	stick(nil)
+	if !eventually(t, 15*time.Second, func() bool { _, ok := g.key(); return !ok }) {
+		t.Fatal("the raise was not retried")
+	}
+	if g.running("UNDER") || g.driver.actCount() != 1 {
+		t.Errorf("the fleet %+v, acts %d", g.driver.fleet, g.driver.actCount())
+	}
+}
+
+// A remove stamped while the operator's node_provision runs archives N and
+// does not outlive it: the act reverses the decision (architecture §3.13.10).
+func TestMemoryGrowthProvisionedMeanwhile(t *testing.T) {
+	g := newGrowth(t)
+	decisions := g.operator()
+	g.node("UNDER", under, 0.5, nil)
+	g.asks()
+	g.attempt()
+	g.driver.mu.Lock()
+	g.driver.onProvision = func() {
+		decisions <- "remove"
+		if !eventually(t, 10*time.Second, func() bool { k, _ := g.key(); return k.Decision == "remove" }) {
+			t.Error("remove was not stamped")
+		}
+	}
+	g.driver.mu.Unlock()
+	if typ, data := g.outcome(g.send(request{targetTopic: "pick", artifactRef: under})); typ != bus.TypeCompleted {
+		t.Fatalf("%s %v", typ, data)
+	}
+	if !eventually(t, 15*time.Second, func() bool { _, ok := g.key(); return !ok }) {
+		k, _ := g.key()
+		t.Fatalf("the key stays: %+v", k)
+	}
+	if g.running("UNDER") || !g.running("UNODE1") {
+		t.Errorf("the fleet %+v", g.driver.fleet)
 	}
 }
 

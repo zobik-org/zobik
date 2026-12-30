@@ -226,6 +226,10 @@ type fakeDriver struct {
 	acts     []spawner.Provisioning
 	renewals map[string]int
 	refusal  error
+	// stuck fails every decommission, and onProvision runs before each node
+	// comes up.
+	stuck       error
+	onProvision func()
 	// decommissioned and images are the nodes and the images it removed.
 	decommissioned []string
 	images         []string
@@ -294,6 +298,12 @@ const defaultFloor = 0.5
 
 func (d *fakeDriver) Provision(_ context.Context, p spawner.Provisioning) (*spawner.Node, error) {
 	d.mu.Lock()
+	hook := d.onProvision
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.acts = append(d.acts, p)
 	if d.refusal != nil {
@@ -316,6 +326,9 @@ func (d *fakeDriver) Provision(_ context.Context, p spawner.Provisioning) (*spaw
 func (d *fakeDriver) Decommission(_ context.Context, n spawner.Running) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stuck != nil {
+		return d.stuck
+	}
 	d.fleet = slices.DeleteFunc(d.fleet, func(r spawner.Running) bool { return r.NodeID == n.NodeID })
 	d.decommissioned = append(d.decommissioned, n.NodeID)
 	return nil

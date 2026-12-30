@@ -214,7 +214,7 @@ On Windows and macOS there is also a hard cut, that of the engine's VM (§6), wh
 
 * **The key goes first, and one loop carries it forward.** The loop announces the attempt the key names, the first one after its `notice` on `network_risk`, and applies the decision once it is stamped, with the fleet in its hands. The ids of the events derive from the attempt's `TaskID`, so what a restart repeats is deduplicated. The library shows the key without the question (§3.13.3).
 * **A round without an answer writes the next attempt in the key.** The silence of the final round, a `task.aborted` and a decision outside the options stamp `remove`, and a second `notice` broadcasts it with its `outcome`.
-* **A close that never comes is not waited for forever.** An attempt still open after twice `hitl_response_window` is asked again in a new one: its close was lost, or was discarded for coming from someone else (§6, *The root and the split Operator Channel*).
+* **A close that never comes is not waited for forever.** An attempt still open after twice the `hitl_response_window` its trace pinned is asked again in a new one: its close was lost, or was discarded for coming from someone else (§6, *The root and the split Operator Channel*). The time counts from its announcement, or from the start of the Spawner if that is later, because an answer that arrived while it was down is still to be read.
 
 **The Spawner broadcasts a condition's `notice` when it creates the key that backs it** (§3.15.7), and an update of the key broadcasts nothing. Its `subject` is the key (§1.2.11), and its `id` derives from the key and its `since`. A broadcast that fails is not repeated, because the key stays as queryable state.
 

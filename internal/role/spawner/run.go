@@ -149,6 +149,9 @@ type spawner struct {
 	sweep chan struct{}
 	// growth wakes the loop of the memory_growth queries (architecture §3.13.10).
 	growth chan struct{}
+	// asked are the attempts of the memory_growth queries its keys hold open,
+	// under mu; nil until the loop reads them.
+	asked map[string]bool
 	// queries are the queries it opened whose close it waits for, by TaskID.
 	qmu     sync.Mutex
 	queries map[string]chan *bus.Event
