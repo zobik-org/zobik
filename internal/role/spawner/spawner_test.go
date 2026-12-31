@@ -226,6 +226,10 @@ type fakeDriver struct {
 	acts     []spawner.Provisioning
 	renewals map[string]int
 	refusal  error
+	// stuck fails every decommission, and onProvision runs before each node
+	// comes up.
+	stuck       error
+	onProvision func()
 	// decommissioned and images are the nodes and the images it removed.
 	decommissioned []string
 	images         []string
@@ -294,6 +298,12 @@ const defaultFloor = 0.5
 
 func (d *fakeDriver) Provision(_ context.Context, p spawner.Provisioning) (*spawner.Node, error) {
 	d.mu.Lock()
+	hook := d.onProvision
+	d.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.acts = append(d.acts, p)
 	if d.refusal != nil {
@@ -316,6 +326,9 @@ func (d *fakeDriver) Provision(_ context.Context, p spawner.Provisioning) (*spaw
 func (d *fakeDriver) Decommission(_ context.Context, n spawner.Running) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.stuck != nil {
+		return d.stuck
+	}
 	d.fleet = slices.DeleteFunc(d.fleet, func(r spawner.Running) bool { return r.NodeID == n.NodeID })
 	d.decommissioned = append(d.decommissioned, n.NodeID)
 	return nil
@@ -374,6 +387,10 @@ type fixture struct {
 	// kills carries the deaths by memory the engine reports to the real
 	// Network Monitor, by node.
 	kills chan string
+	// notices are those broadcast on network_risk, and restart starts the
+	// Spawner again over the same volume.
+	notices chan *nats.Msg
+	restart func()
 }
 
 // embeddingModel is the network's embedding_model: the act resolves the space
@@ -408,12 +425,13 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 		channel: n.ID("channel_operator"),
 		closes:  n.Tap("task.*." + n.ID("channel_operator") + ".*"),
 		kills:   make(chan string, 8),
+		notices: n.Tap(bus.SubjectNotice("network_risk")),
 	}
 	f.cat.add(catalog.Entry{
 		Registration: catalog.Registration{Topic: "echo", ArtifactRef: echo, CapabilityText: "repeats", AuthorID: "seeding", Requires: map[string]json.RawMessage{}},
 		ScanResult:   catalog.ScanResult{Verdict: "pass", RulesetVersion: ruleset},
 	})
-	n.Start("spawner", func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
+	body := func(ctx context.Context, rt *role.Runtime, nc *nats.Conn) error {
 		return spawner.Run(ctx, rt, nc, spawner.Options{
 			Network: network, Driver: f.driver, Registry: f.registry, IdentityLifetime: lifetime,
 			Context: n.ContextClient(bus.SpawnerScope.Role, n.Identity("spawner")),
@@ -424,7 +442,12 @@ func newFixtureWith(t *testing.T, lifetime time.Duration, noCatalog bool, monito
 				return f.cat, nil
 			},
 		})
-	})
+	}
+	_, stop := n.StartStoppable("spawner", body)
+	f.restart = func() {
+		stop()
+		_, stop = n.StartStoppable("spawner", body)
+	}
 	if monitor != nil {
 		f.monitor = monitor
 		monitor.start(n)

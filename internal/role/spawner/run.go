@@ -76,6 +76,8 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 		niches:    map[string]niche{},
 		audiences: map[string]bool{},
 		sweep:     make(chan struct{}, 1),
+		growth:    make(chan struct{}, 1),
+		started:   time.Now(),
 		queries:   map[string]chan *bus.Event{},
 	}
 	for _, topic := range []string{TopicProvision, TopicRetire, TopicReview, TopicCatalogQuery, TopicTopicQuery} {
@@ -95,6 +97,7 @@ func Run(ctx context.Context, rt *role.Runtime, nc *nats.Conn, o Options) error 
 	s.loadAudiences(ctx)
 	go s.serveSweep(ctx)
 	go s.serveActs(ctx, rt.Loop("acts", actTimeout+time.Minute))
+	go s.serveGrowth(ctx, rt.Loop("growth", actTimeout+time.Minute))
 	go s.serveRenewal(ctx, rt.Loop("renewal", 5*time.Minute))
 	rt.SetReady(true)
 	role.Consume(ctx, l, consumer, func(m jetstream.Msg) { s.handle(ctx, m) })
@@ -127,6 +130,8 @@ type spawner struct {
 	// evictions are the moments of the evictions within eviction_pressure_window.
 	pinned    map[string]int
 	evictions []time.Time
+	// started is when the role started: what it evicted before is unknown.
+	started time.Time
 
 	// obs is what it derives by observing the stream (architecture §3.13.1).
 	obs *observer
@@ -142,6 +147,11 @@ type spawner struct {
 	audiences map[string]bool
 	// sweep asks for the regeneration of every stale vector (architecture §3.13.7).
 	sweep chan struct{}
+	// growth wakes the loop of the memory_growth queries (architecture §3.13.10).
+	growth chan struct{}
+	// asked are the attempts of the memory_growth queries its keys hold open,
+	// under mu; nil until the loop reads them.
+	asked map[string]bool
 	// queries are the queries it opened whose close it waits for, by TaskID.
 	qmu     sync.Mutex
 	queries map[string]chan *bus.Event
@@ -209,6 +219,17 @@ func (s *spawner) handle(ctx context.Context, m jetstream.Msg) {
 		assignee := strings.TrimPrefix(m.Subject(), bus.TypeAssigned+".")
 		topic := s.obs.assigned(e.Subject, assignee, now, s.leaseTTL())
 		if assignee != s.rt.ID {
+			var d struct {
+				Topic string `json:"topic"`
+			}
+			_ = json.Unmarshal(e.Data, &d) // a field of another type reads as absent
+			if d.Topic == topicOperator {
+				if err := s.growthAssigned(opCtx, e.Subject, assignee); err != nil {
+					log.Printf("spawner: the award of %s: %v", e.Subject, err)
+					m.NakWithDelay(time.Second)
+					return
+				}
+			}
 			switch {
 			case strings.HasPrefix(topic, signing.HITLPrefix):
 				s.reached(ctx, topic)
@@ -237,6 +258,17 @@ func (s *spawner) handle(ctx context.Context, m jetstream.Msg) {
 	case bus.TypeCompleted, bus.TypeFailed, bus.TypeAborted:
 		s.obs.closed(&e)
 		s.queryClosed(&e)
+		if m.Subject() == bus.SubjectTerminal(e.Type, s.rt.ID, topicOperator) {
+			var delivery uint64 = 1
+			if md, err := m.Metadata(); err == nil {
+				delivery = md.NumDelivered
+			}
+			if err := s.growthClosed(opCtx, &e, delivery); err != nil {
+				log.Printf("spawner: the close of %s: %v", e.Subject, err)
+				m.NakWithDelay(time.Second)
+				return
+			}
+		}
 	}
 	m.Ack()
 }
@@ -437,10 +469,14 @@ func (s *spawner) instantiate(ctx context.Context, cat Catalog, a *claim.Assignm
 	case scan.RulesetVersion != status.RulesetVersion:
 		return nil, Refuse(CodeRequestInvalid, "the entry's analysis is of an earlier ruleset and is being redone")
 	}
-	return s.bringUp(ctx, cat, upRequest{
+	node, err := s.bringUp(ctx, cat, upRequest{
 		entry: *entry, associations: associations, proof: req.OperatorProof, grants: proof.ProvisionGrants,
 		request: a,
 	})
+	if err == nil {
+		s.provisionedAgain(ctx, cat, entry.ArtifactRef)
+	}
+	return node, err
 }
 
 // upRequest is what brings up a node of an entry: the egress slots and the

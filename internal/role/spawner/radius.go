@@ -202,6 +202,13 @@ func (s *spawner) moveFloor(ctx context.Context, cat Catalog, a *claim.Assignmen
 	if !ok {
 		return nil, outcome{}, fmt.Errorf("the entry %s of %s is not in the Catalog", n.ArtifactRef, n.NodeID)
 	}
+	// The operator refused the reservation another instance would come up with
+	// (architecture §3.13.10).
+	if removed, err := s.removedByGrowth(ctx, cat, n.ArtifactRef); err != nil {
+		return nil, outcome{}, err
+	} else if removed {
+		return nil, s.noAction(ReasonMemoryGrowth), nil
+	}
 	r.entry, r.request = *entry, a
 	node, err := s.bringUp(ctx, cat, r)
 	var refusal *Refusal

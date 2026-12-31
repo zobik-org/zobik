@@ -82,35 +82,6 @@ func TestMemoryRaiseOnce(t *testing.T) {
 	}
 }
 
-// Above memory_auto_share of the capacity the Spawner stamps the entry's
-// reservation-raise key, N keeps running with its reservation, and the
-// reviews of its deaths close no_action with memory_growth; the library
-// carries the key (architecture §3.13.10).
-func TestMemoryGrowthAsks(t *testing.T) {
-	c := newComparison(t)
-	c.node("UNDER", under, 0.5, nil)
-	// 512 + 32 is above a quarter of 1700 and fits in it.
-	c.capacity(1700)
-	for range 2 {
-		typ, data := c.reviewed("memory_exhausted", vector(10, 0.2, 1, 100))
-		if typ != bus.TypeCompleted || data["action"] != spawner.ActionNoAction || data["reason"] != spawner.ReasonMemoryGrowth ||
-			data["snooze_until"] != float64(86400000) {
-			t.Fatalf("%s %v", typ, data)
-		}
-	}
-	if c.driver.actCount() != 0 || !c.running("UNDER") || c.reservation() != 0 {
-		t.Fatalf("acts %d, the reservation %d", c.driver.actCount(), c.reservation())
-	}
-	var key struct {
-		MemoryRequired int64     `json:"memory_required"`
-		Since          time.Time `json:"since"`
-		TaskID         string    `json:"task_id"`
-	}
-	if _, ok, _ := c.cat.Record(c.Ctx, network, "memory_growth:"+under, &key); !ok || key.MemoryRequired != 512 || key.Since.IsZero() || key.TaskID != "" {
-		t.Errorf("the key %v %+v", ok, key)
-	}
-}
-
 // Above the capacity the Spawner archives N with memory_exceeded, which keeps
 // the entry out of vacancy, and the entry keeps the raised reservation
 // (architecture §3.13.10).

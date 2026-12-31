@@ -112,7 +112,8 @@ func (s *spawner) victims(fleet []Running, short int64, now time.Time) []Running
 
 // evicted counts n evictions, and stamps the capacity-pressure key when the
 // window holds more than eviction_pressure_threshold (architecture §3.13.10).
-// The notice enters with La contención.
+// Creating the key broadcasts fleet_capacity_pressure; a later eviction only
+// updates it (architecture §3.15.7).
 func (s *spawner) evicted(ctx context.Context, cat Catalog, n int) {
 	window := s.head.Load().Duration("eviction_pressure_window")
 	var threshold int
@@ -133,23 +134,38 @@ func (s *spawner) evicted(ctx context.Context, cat Catalog, n int) {
 	}
 	key := capacityPressure{Since: now.UTC(), Evictions: count}
 	var prev capacityPressure
-	if _, ok, err := cat.Record(ctx, s.o.Network, keyCapacityPressure, &prev); err == nil && ok {
-		key.Since = prev.Since
+	_, stamped, err := cat.Record(ctx, s.o.Network, keyCapacityPressure, &prev)
+	if err == nil {
+		if stamped {
+			key.Since = prev.Since
+		}
+		err = cat.PutRecord(ctx, s.o.Network, keyCapacityPressure, key, catalog.Write{})
 	}
-	if err := cat.PutRecord(ctx, s.o.Network, keyCapacityPressure, key, catalog.Write{}); err != nil {
+	if err != nil {
 		log.Printf("spawner: stamping the capacity pressure: %v", err)
+		return
+	}
+	if !stamped {
+		capacity, _ := s.o.Driver.Capacity()
+		s.warn(ctx, kindCapacityPressure, keyCapacityPressure, key.Since, map[string]any{"evictions": count, "fleet_capacity": capacity})
 	}
 }
 
 // pressure is the renewal's check of both pressure keys: it deletes the
 // capacity one after a whole window without evictions, and stamps or deletes
 // the storage one against artifact_storage_pressure_share (architecture
-// §3.13.3, §3.13.10).
+// §3.13.3, §3.13.10). What was evicted before a start is unknown, so the window
+// counts from it. Creating the storage key broadcasts
+// artifact_storage_pressure (architecture §3.15.7).
 func (s *spawner) pressure(ctx context.Context, cat Catalog) {
 	window := s.head.Load().Duration("eviction_pressure_window")
 	now := time.Now()
 	s.mu.Lock()
-	quiet := len(s.evictions) == 0 || now.Sub(s.evictions[len(s.evictions)-1]) > window
+	last := s.started
+	if n := len(s.evictions); n > 0 {
+		last = s.evictions[n-1]
+	}
+	quiet := now.Sub(last) > window
 	if quiet {
 		s.evictions = nil
 	}
@@ -174,11 +190,19 @@ func (s *spawner) pressure(ctx context.Context, cat Catalog) {
 	}
 	key := storagePressure{Since: now.UTC(), Occupied: status.Occupied, Capacity: status.Capacity}
 	var prev storagePressure
-	if _, ok, err := cat.Record(ctx, s.o.Network, keyStoragePressure, &prev); err == nil && ok {
-		key.Since = prev.Since
+	_, stamped, err := cat.Record(ctx, s.o.Network, keyStoragePressure, &prev)
+	if err == nil {
+		if stamped {
+			key.Since = prev.Since
+		}
+		err = cat.PutRecord(ctx, s.o.Network, keyStoragePressure, key, catalog.Write{})
 	}
-	if err := cat.PutRecord(ctx, s.o.Network, keyStoragePressure, key, catalog.Write{}); err != nil {
+	if err != nil {
 		log.Printf("spawner: stamping the storage pressure: %v", err)
+		return
+	}
+	if !stamped {
+		s.warn(ctx, kindStoragePressure, keyStoragePressure, key.Since, map[string]any{"occupied": key.Occupied, "capacity": key.Capacity})
 	}
 }
 

@@ -429,7 +429,7 @@ function renderLibrary() {
     const marks = [];
     if (e.veto_mark) marks.push("vetoed");
     if (e.deletion_mark) marks.push("image deleted");
-    if (e.memory_growth) marks.push("needs more memory");
+    if (e.memory_growth) marks.push(e.memory_growth.decision === "remove" ? "removed for its memory" : "needs more memory");
     const seeded = e.acquisition?.provenance === "seeded";
     const facts = [
       ["Artifact", e.artifact_ref],
@@ -572,10 +572,17 @@ function renderStatus() {
       el("button", { class: "link", onclick: () => showView("config") }, "Open the configuration")));
   }
   for (const e of (lib?.entries || []).filter((e) => e.memory_growth)) {
+    if (e.memory_growth.decision === "remove") {
+      items.push(el("li", {},
+        el("strong", {}, `The network no longer brings up a node of ${e.topic} on its own. `),
+        `It needs ${e.memory_growth.memory_required} MB, above the share of the fleet the network raises without asking, and the question closed with its removal. `,
+        "Provisioning the entry from the library brings it back with that memory."));
+      continue;
+    }
     items.push(el("li", {},
       el("strong", {}, `${e.topic} needs more memory than the network gives it on its own. `),
       `Its node died for exceeding its reservation, and the next one needs ${e.memory_growth.memory_required} MB, above the share of the fleet the network raises without asking, since ${since(e.memory_growth.since)}. `,
-      "Meanwhile the node keeps running with its current reservation and loses the tasks that need more. Removing it leaves the topic vacant."));
+      "Meanwhile the node keeps running with its current reservation and loses the tasks that need more. The question is in the work area; without an answer, the node is removed."));
   }
   for (const a of c?.audiences || []) {
     items.push(el("li", {},
@@ -655,8 +662,10 @@ function renderQuestion(q) {
     const since = d.since && !Number.isNaN(Date.parse(d.since)) ? new Date(d.since).toLocaleString() : d.since;
     const facts = [["Scope", d.scope], ["Since", since]].filter(([, v]) => v);
     if (facts.length) li.append(el("dl", { class: "facts" }, ...facts.flatMap(([k, v]) => [el("dt", {}, k), el("dd", {}, String(v))])));
-    const evidence = d.evidence ?? d.details;
-    if (evidence !== undefined) li.append(el("pre", {}, JSON.stringify(evidence, null, 2)));
+    // The details name what the question is about; the evidence supports it.
+    for (const facts of [d.details, d.evidence]) {
+      if (facts !== undefined) li.append(el("pre", {}, JSON.stringify(facts, null, 2)));
+    }
   }
   if (q.outcome_if_silent) li.append(el("div", { class: "state" }, `If nobody answers: ${q.outcome_if_silent}.`));
   if (q.final_round) li.append(el("div", { class: "state" }, "Last round: it is not asked again."));

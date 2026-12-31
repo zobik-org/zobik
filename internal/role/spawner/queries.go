@@ -322,6 +322,7 @@ func (s *spawner) library(ctx context.Context, cat Catalog) (*Library, error) {
 		for _, r := range growths[e.ArtifactRef] {
 			var g memoryGrowth
 			if json.Unmarshal(r.Value, &g) == nil {
+				g.Question = nil
 				le.MemoryGrowth = &g
 			}
 		}

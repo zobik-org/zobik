@@ -158,12 +158,15 @@ var ChannelScope = Scope{
 // provisioned under and the rates its embeddings are valued with, creates and
 // deletes the nodes' durable consumers, observes the lease renewals, which
 // tell it which node is busy, and announces the point query of the snapshot
-// it archives with (architecture §3.13.1, §3.13.3, §3.13.10, implementation
-// §1.2.1, §1.2.4, §8.5).
+// it archives with. It opens the operator's queries and broadcasts network_risk
+// (architecture §3.13.1, §3.13.3, §3.13.10, §3.15.7, implementation §1.2.1,
+// §1.2.4, §8.5).
 var SpawnerScope = Scope{
 	Role: "spawner",
 	Publish: join(consumerPub, configRead, ratesRead, participant, []string{
 		"task.announced.node_query",
+		"task.announced.hitl_contact_operator",
+		"notice.network_risk",
 		"$JS.API.CONSUMER.CREATE.task.>",
 		"$JS.API.CONSUMER.DELETE.task.>",
 	}),
